@@ -37,3 +37,6 @@ data/
 # Environment / secrets
 .env
 .env.local
+
+# Local helper tools
+tools/
