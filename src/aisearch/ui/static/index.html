@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="app-token" content="__APP_TOKEN__" />
+  <title>AI Search on CPU</title>
+  <link rel="stylesheet" href="/static/vendor/katex/katex.min.css" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-mark" aria-hidden="true"></div>
+        <div class="brand-text">
+          <span class="brand-title">AI Search on CPU</span>
+          <span class="brand-subtitle" id="active-models-label">Загрузка конфигурации...</span>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-secondary" id="btn-open-db">
+          Что в базе?
+        </button>
+        <button type="button" class="btn btn-secondary" id="btn-open-models">
+          Модели и ОЗУ
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Resizable Workspace -->
+    <main class="workspace-grid">
+      <!-- Left Panel: Database & Chats -->
+      <aside class="sources-panel" id="sources-panel" aria-label="Навигация">
+        <div class="sidebar-top-switch" role="tablist" aria-label="Раздел">
+          <button type="button" class="mode-tab active" data-tab="db" id="btn-sidebar-db">
+            База данных
+          </button>
+          <button type="button" class="mode-tab" data-tab="chats" id="btn-sidebar-chats">
+            Чаты
+          </button>
+        </div>
+
+        <!-- Tab 1: Knowledge Base -->
+        <div id="sidebar-db-pane" class="sidebar-pane">
+          <div class="panel-header">
+            <h2 class="panel-title">Источники</h2>
+            <span class="coverage-pill" id="sources-coverage-pill" title="Проиндексировано активных документов">0 / 0</span>
+          </div>
+
+          <div class="workspace-mode-switch" role="tablist" aria-label="Режим базы">
+            <button type="button" class="mode-tab active" data-mode="GLOBAL" id="btn-mode-global">
+              Глобальная база
+            </button>
+            <button type="button" class="mode-tab" data-mode="CUSTOM_FOLDER" id="btn-mode-custom">
+              Папки на диске
+            </button>
+          </div>
+
+          <!-- Global Mode: Upload & Drag-and-Drop -->
+          <div id="global-upload-section" class="upload-section">
+            <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Добавить или перетащить файлы">
+              <div class="dropzone-text">Перетащите файлы сюда (Drag &amp; Drop)</div>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-add-files">
+                + Добавить файлы
+              </button>
+              <input
+                type="file"
+                id="file-upload-input"
+                class="hidden"
+                multiple
+                accept=".pdf,.docx,.xlsx,.md,.txt,.csv,.log,.png,.jpg,.jpeg,.webp,.bmp,.tiff,.tif"
+              />
+            </div>
+          </div>
+
+          <!-- Custom Folders Mode: Folder list & add/remove -->
+          <div id="folders-section" class="folders-section hidden">
+            <div class="folder-bar">
+              <span class="folder-path" id="workspace-path-label" title="">—</span>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-pick-folder">
+                + Папка...
+              </button>
+            </div>
+            <div class="folders-list" id="folders-list"></div>
+          </div>
+
+          <div class="index-controls">
+            <div class="index-toolbar">
+              <button type="button" class="btn btn-primary flex-1" id="btn-index">
+                Проиндексировать
+              </button>
+              <button type="button" class="btn btn-danger flex-1 hidden" id="btn-cancel-index">
+                Остановить
+              </button>
+              <label class="workers-control" title="Количество параллельных потоков индексации и OCR">
+                <span>Потоки</span>
+                <select id="index-workers-select" class="select-input select-sm">
+                  <option value="1">1</option>
+                  <option value="2" selected>2</option>
+                  <option value="3">3</option>
+                  <option value="4">4</option>
+                </select>
+              </label>
+            </div>
+            <div class="index-sub-actions">
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-index" title="Удалить индекс текущей базы (файлы на диске не удаляются)">
+                Сбросить индекс
+              </button>
+            </div>
+          </div>
+
+          <div class="progress-box hidden" id="index-progress-box">
+            <div class="progress-meta">
+              <span id="index-progress-label">Подготовка...</span>
+              <span id="index-progress-percent">0%</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="index-progress-fill" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div class="sources-list" id="sources-list">
+            <div class="empty-state-sm">Выберите папку и нажмите «Проиндексировать».</div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Chats -->
+        <div id="sidebar-chats-pane" class="sidebar-pane hidden">
+          <div class="panel-header">
+            <h2 class="panel-title">История чатов</h2>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-new-chat">
+              + Новый чат
+            </button>
+          </div>
+          <div class="chats-list" id="chats-list">
+            <div class="empty-state-sm">Сохранённых чатов пока нет. Задайте первый вопрос.</div>
+          </div>
+        </div>
+      </aside>
+
+      <div class="panel-resizer" id="left-resizer" title="Потяните, чтобы изменить ширину боковой панели" role="separator" aria-orientation="vertical"></div>
+
+      <!-- Right Panel: Chat & Citations -->
+      <section class="chat-panel" aria-label="Чат по документам">
+        <div class="chat-breadcrumb" id="chat-context-bar">
+          <div class="chat-breadcrumb-left">
+            <span class="breadcrumb-brand">AI Search on CPU</span>
+            <span class="breadcrumb-sep" aria-hidden="true">/</span>
+            <span class="chat-context-badge" id="chat-ws-badge">Глобальная база</span>
+          </div>
+          <span class="chat-context-meta" id="chat-ws-meta"></span>
+        </div>
+        <div class="banner banner-info hidden" id="coverage-banner"></div>
+        <div class="banner banner-warn hidden" id="uncalibrated-banner"></div>
+
+        <div class="chat-messages" id="chat-messages">
+          <div class="chat-empty" id="chat-empty-state">
+            <h3>Локальный фактологический поиск</h3>
+            <p>
+              Включите нужные документы слева и задайте вопрос. Ответы строятся строго по
+              выбранным источникам с проверкой цитат и честным отказом при нехватке данных.
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          class="btn-scroll-bottom hidden"
+          id="btn-scroll-bottom"
+          title="Прокрутить вниз"
+          aria-label="Прокрутить вниз"
+        >↓</button>
+
+        <div class="chat-composer-wrap">
+          <form class="composer-dock" id="chat-form">
+            <textarea
+              id="chat-input"
+              class="chat-input"
+              rows="2"
+              placeholder="Задайте вопрос по включённым документам..."
+              disabled
+            ></textarea>
+            <div class="composer-bar">
+              <div class="composer-bar-left">
+                <button
+                  type="button"
+                  class="btn-composer-add"
+                  id="btn-composer-add"
+                  title="Добавить файлы в глобальную базу"
+                  aria-label="Добавить файлы"
+                >+</button>
+                <label class="option-pill" title="Модель сама оценивает релевантность и переформулирует запрос до 5 раз (ReAct)">
+                  <input type="checkbox" id="toggle-react-mode" />
+                  <span>ReAct</span>
+                </label>
+                <label class="option-pill" title="Включить внутренние рассуждения модели перед ответом (дольше на CPU)">
+                  <input type="checkbox" id="toggle-thinking-mode" />
+                  <span>Размышления</span>
+                </label>
+              </div>
+              <div class="composer-bar-right">
+                <button
+                  type="submit"
+                  class="btn-send-circle"
+                  id="btn-send"
+                  title="Отправить"
+                  aria-label="Отправить"
+                  disabled
+                >↑</button>
+                <button
+                  type="button"
+                  class="btn-stop-circle hidden"
+                  id="btn-cancel-chat"
+                  title="Остановить генерацию"
+                  aria-label="Остановить"
+                >■</button>
+              </div>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- Resizer & Slide-over Preview Card for Citations -->
+      <div class="panel-resizer hidden" id="preview-resizer" title="Потяните, чтобы изменить ширину панели источника" role="separator" aria-orientation="vertical"></div>
+      <aside class="citation-preview hidden" id="citation-preview" aria-label="Предпросмотр источника">
+        <div class="preview-header">
+          <div class="preview-header-info">
+            <div class="preview-title" id="preview-file">Источник</div>
+            <div class="preview-meta" id="preview-meta"></div>
+          </div>
+          <div class="preview-header-actions">
+            <div class="preview-mode-switch hidden" id="preview-mode-switch">
+              <button type="button" class="mode-tab active" id="btn-preview-pdf">PDF</button>
+              <button type="button" class="mode-tab" id="btn-preview-text">Текст</button>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-close-preview" aria-label="Закрыть">
+              ✕
+            </button>
+          </div>
+        </div>
+        <div class="pdf-toolbar hidden" id="pdf-toolbar">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-pdf-prev" title="Предыдущая страница">▲</button>
+          <span class="pdf-page-indicator" id="pdf-page-indicator">Стр. 1 / 1</span>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-pdf-next" title="Следующая страница">▼</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-pdf-jump-cite" title="Перейти к выделенному фрагменту">К цитате</button>
+        </div>
+        <div class="pdf-viewer hidden" id="pdf-viewer"></div>
+        <div class="preview-crop-wrap hidden" id="preview-crop-wrap">
+          <img id="preview-crop-img" alt="Иллюстрация из документа" />
+          <div class="preview-crop-caption hidden" id="preview-crop-caption"></div>
+        </div>
+        <div class="preview-body" id="preview-text"></div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Drawer: Database & Diagnostic Inspector ("Что в базе?") -->
+  <div class="drawer-backdrop hidden" id="db-drawer-backdrop">
+    <div class="drawer" role="dialog" aria-modal="true" aria-labelledby="db-drawer-title">
+      <div class="drawer-header">
+        <h2 id="db-drawer-title">Что в базе и диагностика</h2>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-drawer="db-drawer-backdrop">✕</button>
+      </div>
+      <div class="drawer-body" id="db-drawer-body">
+        <div class="empty-state-sm">Загрузка сводки...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Drawer: Model Manager -->
+  <div class="drawer-backdrop hidden" id="models-drawer-backdrop">
+    <div class="drawer drawer-wide" role="dialog" aria-modal="true" aria-labelledby="models-drawer-title">
+      <div class="drawer-header">
+        <h2 id="models-drawer-title">Менеджер моделей и памяти</h2>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-drawer="models-drawer-backdrop">✕</button>
+      </div>
+      <div class="drawer-body">
+        <section class="card-section" id="hardware-status-box">
+          <h3>Ресурсы системы</h3>
+          <div class="hw-grid" id="hw-grid">Загрузка...</div>
+        </section>
+
+        <section class="card-section">
+          <h3>Пресеты моделей</h3>
+          <div class="presets-list" id="presets-list"></div>
+        </section>
+
+        <section class="card-section">
+          <h3>Загрузка GGUF с Hugging Face</h3>
+          <div class="hf-form">
+            <div class="hf-row">
+              <input
+                type="text"
+                id="hf-url-input"
+                class="text-input"
+                placeholder="Repo ID или URL (напр. unsloth/gemma-4-E4B-it-GGUF)"
+              />
+              <select id="hf-role-select" class="select-input">
+                <option value="LLM">LLM</option>
+                <option value="EMBEDDING">Embedding</option>
+              </select>
+              <button type="button" class="btn btn-secondary" id="btn-hf-inspect">
+                Проверить
+              </button>
+            </div>
+            <div class="hf-row">
+              <input
+                type="password"
+                id="hf-token-input"
+                class="text-input"
+                placeholder="Опциональный HF Token (не сохраняется в логах)"
+              />
+            </div>
+            <div id="hf-quants-box" class="hidden">
+              <div class="hf-row">
+                <select id="hf-quant-select" class="select-input flex-1"></select>
+                <button type="button" class="btn btn-primary" id="btn-hf-download">
+                  Скачать и активировать
+                </button>
+              </div>
+              <div id="hf-compat-info" class="compat-info"></div>
+            </div>
+            <div id="hf-download-progress" class="progress-box hidden">
+              <div class="progress-meta">
+                <span id="hf-dl-label">Загрузка...</span>
+                <span id="hf-dl-stats">0%</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" id="hf-dl-fill" style="width: 0%"></div>
+              </div>
+              <div class="hf-dl-actions">
+                <button type="button" class="btn btn-danger btn-sm" id="btn-hf-cancel">
+                  Отменить загрузку
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card-section">
+          <h3>Обслуживание хранилища</h3>
+          <p class="muted-text">
+            Удаление неактивных таблиц <code>vec_chunks_*</code> и сжатие файла базы данных (<code>VACUUM</code>).
+          </p>
+          <button type="button" class="btn btn-secondary" id="btn-db-prune">
+            Очистить старые индексы и сжать БД
+          </button>
+          <span class="muted-text" id="prune-result-label"></span>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/vendor/markdown-it.min.js"></script>
+  <script src="/static/vendor/katex/katex.min.js"></script>
+  <script src="/static/vendor/katex/auto-render.min.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

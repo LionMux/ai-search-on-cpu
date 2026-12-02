@@ -1,0 +1,1 @@
+"""System hardware inspection adapters."""
