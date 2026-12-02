@@ -5,12 +5,16 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 
+import snowballstemmer
 from markdown_it import MarkdownIt
 
 from aisearch.core import config
 from aisearch.domain import models
 
 _CITATION_GROUP_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
+_MULTI_CITATION_BRACKET_RE = re.compile(r"\[\s*(\d+(?:\s*,\s*\d+)+)\s*\]")
+_LATEX_DISPLAY_RE = re.compile(r"\$\$.*?\$\$", re.DOTALL)
+_LATEX_INLINE_RE = re.compile(r"\$(?!\s)([^$\n]+?)(?<!\s)\$")
 _NUMBER_RE = re.compile(r"(?<![A-Za-zА-Яа-яЁё_])\d+(?:[ \u00a0]\d{3})*(?:[.,]\d+)?%?")
 _DATE_RE = re.compile(
     r"\b(?:\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{4}[./-]\d{1,2}[./-]\d{1,2})\b"
@@ -18,7 +22,18 @@ _DATE_RE = re.compile(
 _ENTITY_RE = re.compile(
     r"\b(?:[A-ZА-ЯЁ][A-Za-zА-Яа-яЁё0-9-]{1,}|[A-ZА-ЯЁ0-9]{2,}(?:-[A-ZА-ЯЁ0-9]+)*)\b"
 )
+_CYRILLIC_CHAR_RE = re.compile(r"[А-Яа-яЁё]")
+_WORD_TOKEN_RE = re.compile(r"[0-9A-Za-zА-Яа-яЁё]+")
 _WHITESPACE_RE = re.compile(r"\s+")
+
+
+def normalize_citation_brackets(text: str) -> str:
+    """Expand comma-separated citation brackets like [12, 15] into [12][15]."""
+    def _expand(match: re.Match[str]) -> str:
+        ids = [tok.strip() for tok in match.group(1).split(",") if tok.strip().isdigit()]
+        return "".join(f"[{cid}]" for cid in ids) if ids else match.group(0)
+
+    return _MULTI_CITATION_BRACKET_RE.sub(_expand, text)
 
 
 class CitationVerifier:
@@ -30,24 +45,31 @@ class CitationVerifier:
     ) -> None:
         self._cfg = verifier_cfg
         self._md = MarkdownIt("commonmark")
+        self._ru_stemmer = snowballstemmer.stemmer(self._cfg.stemmer_ru_lang)
+        self._en_stemmer = snowballstemmer.stemmer(self._cfg.stemmer_en_lang)
 
     def verify(
         self,
         answer_text: str,
         candidates: Sequence[models.RetrievalCandidate],
     ) -> models.CitationCheckResult:
-        """Split answer into sentences and deterministically verify citations and facts."""
+        """Split answer into paragraphs/sentences and deterministically verify citations."""
         chunk_map: dict[int, str] = {}
+        chunk_stems_map: dict[int, set[str]] = {}
         for idx, candidate in enumerate(candidates):
             chunk = candidate.chunk
             cid = chunk.chunk_id if chunk.chunk_id is not None else chunk.chunk_index
             enriched_source = f"{chunk.source_name} {chunk.relative_path} {chunk.text}"
-            chunk_map[cid] = self._normalize_text(enriched_source)
+            norm_source = self._normalize_text(enriched_source)
+            stems = self._extract_stem_set(norm_source)
+            chunk_map[cid] = norm_source
+            chunk_stems_map[cid] = stems
             if chunk.chunk_id is None:
-                chunk_map[idx] = self._normalize_text(enriched_source)
+                chunk_map[idx] = norm_source
+                chunk_stems_map[idx] = stems
 
-        sentences = self._split_sentences(answer_text)
-        if not sentences:
+        paragraphs = self._split_paragraphs_and_sentences(answer_text)
+        if not paragraphs:
             return models.CitationCheckResult(
                 verdict=models.VerificationVerdict.UNVERIFIED_RETRACT,
                 sentences=(),
@@ -61,27 +83,92 @@ class CitationVerifier:
         all_cited: list[int] = []
         verified_count = 0
         checked_count = 0
+        sentence_idx = 0
 
-        for idx, sentence in enumerate(sentences):
-            stripped_s = sentence.strip()
-            cited_ids = self._extract_citation_ids(sentence)
-            # Skip structural section headers and list lead-ins ending with ':' (no factual claim)
-            if stripped_s.endswith(":") and not cited_ids:
-                continue
-            for cid in cited_ids:
-                if cid not in all_cited:
-                    all_cited.append(cid)
+        for para_sentences in paragraphs:
+            para_cited_ids: list[int] = []
+            for s in para_sentences:
+                for cid in self._extract_citation_ids(s):
+                    if cid in chunk_map and cid not in para_cited_ids:
+                        para_cited_ids.append(cid)
 
-            facts = self._extract_factual_markers(sentence)
-            has_claims = bool(cited_ids or facts)
-            if not has_claims:
-                continue
+            for sentence in para_sentences:
+                idx = sentence_idx
+                sentence_idx += 1
+                stripped_s = sentence.strip()
+                cited_ids = self._extract_citation_ids(sentence)
+                # Skip structural headers and list lead-ins ending with ':' (no factual claim)
+                if stripped_s.endswith(":") and not cited_ids:
+                    continue
+                for cid in cited_ids:
+                    if cid not in all_cited:
+                        all_cited.append(cid)
 
-            checked_count += 1
-            missing = tuple(cid for cid in cited_ids if cid not in chunk_map)
-            valid_cids = [cid for cid in cited_ids if cid in chunk_map]
+                facts = self._extract_factual_markers(sentence)
+                if not (cited_ids or facts):
+                    continue
 
-            if not valid_cids:
+                checked_count += 1
+                missing = tuple(cid for cid in cited_ids if cid not in chunk_map)
+                valid_cids = [cid for cid in cited_ids if cid in chunk_map]
+
+                if valid_cids:
+                    combined_source = " ".join(chunk_map[cid] for cid in valid_cids)
+                    combined_stems = set().union(*(chunk_stems_map[cid] for cid in valid_cids))
+                    unmatched = self._find_unmatched_facts(facts, combined_source, combined_stems)
+                    is_supported = (not missing) and (not unmatched)
+                    if is_supported:
+                        verified_count += 1
+                        reason = ""
+                    else:
+                        parts: list[str] = []
+                        if missing:
+                            parts.append(f"неизвестные ссылки {missing}")
+                        if unmatched:
+                            parts.append(f"не найдены факты: {', '.join(unmatched)}")
+                        reason = "; ".join(parts)
+                    results.append(
+                        models.SentenceVerification(
+                            sentence_index=idx,
+                            sentence_text=sentence,
+                            cited_chunk_ids=cited_ids,
+                            is_supported=is_supported,
+                            missing_citations=missing,
+                            unmatched_facts=unmatched,
+                            reason=reason,
+                        )
+                    )
+                    continue
+
+                if not missing and self._cfg.inherit_paragraph_citations and para_cited_ids:
+                    para_source = " ".join(chunk_map[cid] for cid in para_cited_ids)
+                    para_stems = set().union(*(chunk_stems_map[cid] for cid in para_cited_ids))
+                    unmatched = self._find_unmatched_facts(facts, para_source, para_stems)
+                    sent_stems = self._extract_stem_set(self._mask_math_if_enabled(sentence))
+                    overlap_ok = (
+                        True
+                        if not sent_stems
+                        else (len(sent_stems & para_stems) / len(sent_stems))
+                        >= self._cfg.min_paraphrase_stem_overlap
+                    )
+                    if not unmatched and overlap_ok:
+                        verified_count += 1
+                        results.append(
+                            models.SentenceVerification(
+                                sentence_index=idx,
+                                sentence_text=sentence,
+                                cited_chunk_ids=(),
+                                is_supported=True,
+                                missing_citations=(),
+                                unmatched_facts=(),
+                                reason="",
+                            )
+                        )
+                        continue
+                    unmatched_out = unmatched if unmatched else facts
+                else:
+                    unmatched_out = facts
+
                 reason = (
                     f"Отсутствуют в контексте: {missing}"
                     if missing
@@ -94,37 +181,10 @@ class CitationVerifier:
                         cited_chunk_ids=cited_ids,
                         is_supported=False,
                         missing_citations=missing,
-                        unmatched_facts=facts,
+                        unmatched_facts=unmatched_out,
                         reason=reason,
                     )
                 )
-                continue
-
-            combined_source = " ".join(chunk_map[cid] for cid in valid_cids)
-            unmatched = self._find_unmatched_facts(facts, combined_source)
-            is_supported = (not missing) and (not unmatched)
-            if is_supported:
-                verified_count += 1
-                reason = ""
-            else:
-                parts: list[str] = []
-                if missing:
-                    parts.append(f"неизвестные ссылки {missing}")
-                if unmatched:
-                    parts.append(f"не найдены факты: {', '.join(unmatched)}")
-                reason = "; ".join(parts)
-
-            results.append(
-                models.SentenceVerification(
-                    sentence_index=idx,
-                    sentence_text=sentence,
-                    cited_chunk_ids=cited_ids,
-                    is_supported=is_supported,
-                    missing_citations=missing,
-                    unmatched_facts=unmatched,
-                    reason=reason,
-                )
-            )
 
         if checked_count == 0:
             verdict = (
@@ -218,8 +278,8 @@ class CitationVerifier:
                     blocks.append(plain)
         return blocks
 
-    def _split_sentences(self, text: str) -> list[str]:
-        """Split Markdown text into plain sentences respecting abbreviations and decimals."""
+    def _split_paragraphs_and_sentences(self, text: str) -> list[list[str]]:
+        """Split Markdown text into paragraph-grouped plain sentences."""
         cleaned = text.strip()
         if not cleaned:
             return []
@@ -228,10 +288,16 @@ class CitationVerifier:
         if not blocks:
             blocks = [cleaned]
 
-        sentences: list[str] = []
+        paragraphs: list[list[str]] = []
         for block in blocks:
-            sentences.extend(self._split_plain_block(block))
-        return sentences
+            sents = self._split_plain_block(block)
+            if sents:
+                paragraphs.append(sents)
+        return paragraphs
+
+    def _split_sentences(self, text: str) -> list[str]:
+        """Split Markdown text into plain sentences respecting abbreviations and decimals."""
+        return [s for para in self._split_paragraphs_and_sentences(text) for s in para]
 
     def _split_plain_block(self, cleaned: str) -> list[str]:
         """Split a plain block into sentences respecting abbreviations and decimal/date dots."""
@@ -277,11 +343,42 @@ class CitationVerifier:
             sentences.append(tail)
         return sentences
 
+    def _stem_word(self, word: str) -> str:
+        """Stem a single Russian or English token via Snowball."""
+        token = word.strip().lower()
+        if not token:
+            return ""
+        if _CYRILLIC_CHAR_RE.search(token):
+            return str(self._ru_stemmer.stemWord(token))
+        return str(self._en_stemmer.stemWord(token))
+
+    def _mask_math_if_enabled(self, text: str) -> str:
+        """Mask LaTeX math spans so algebraic variables do not trigger false entity errors."""
+        if not self._cfg.mask_latex_math:
+            return text
+        masked = _LATEX_DISPLAY_RE.sub(" ", text)
+        return _LATEX_INLINE_RE.sub(" ", masked)
+
+    def _extract_stem_set(self, text: str) -> set[str]:
+        """Extract content-word stems excluding stopwords and pure numbers."""
+        cleaned = _CITATION_GROUP_RE.sub(" ", normalize_citation_brackets(text))
+        stems: set[str] = set()
+        for raw_tok in _WORD_TOKEN_RE.findall(cleaned.lower()):
+            if raw_tok in self._cfg.ignore_stem_stopwords:
+                continue
+            if not any(ch.isalpha() for ch in raw_tok):
+                continue
+            stem = self._stem_word(raw_tok)
+            if stem:
+                stems.add(stem)
+        return stems
+
     @staticmethod
     def _extract_citation_ids(sentence: str) -> tuple[int, ...]:
         """Extract all integer [chunk_id] references in order of appearance."""
+        normalized = normalize_citation_brackets(sentence)
         found: list[int] = []
-        for match in _CITATION_GROUP_RE.finditer(sentence):
+        for match in _CITATION_GROUP_RE.finditer(normalized):
             raw_group = match.group(1)
             for token in raw_group.split(","):
                 stripped = token.strip()
@@ -293,7 +390,8 @@ class CitationVerifier:
 
     def _extract_factual_markers(self, sentence: str) -> tuple[str, ...]:
         """Extract normalized dates, numbers, percentages, and capitalized entities."""
-        without_cites = _CITATION_GROUP_RE.sub(" ", sentence)
+        without_cites = _CITATION_GROUP_RE.sub(" ", normalize_citation_brackets(sentence))
+        without_cites = self._mask_math_if_enabled(without_cites)
         markers: list[str] = []
 
         for date_match in _DATE_RE.finditer(without_cites):
@@ -331,9 +429,18 @@ class CitationVerifier:
 
         return tuple(markers)
 
-    @staticmethod
-    def _find_unmatched_facts(facts: Sequence[str], normalized_source: str) -> tuple[str, ...]:
-        """Return facts not present in the normalized combined text of cited chunks."""
+    def _find_unmatched_facts(
+        self,
+        facts: Sequence[str],
+        normalized_source: str,
+        combined_stems: set[str] | None = None,
+    ) -> tuple[str, ...]:
+        """Return facts not present in the normalized combined text or stems of cited chunks."""
+        stems = (
+            combined_stems
+            if combined_stems is not None
+            else self._extract_stem_set(normalized_source)
+        )
         unmatched: list[str] = []
         for fact in facts:
             if any(ch.isdigit() for ch in fact):
@@ -354,9 +461,27 @@ class CitationVerifier:
 
             if fact in normalized_source:
                 continue
-            # Handle Russian inflection stems for capitalized names/organizations (prefix match >=5)
-            if len(fact) >= 6 and fact.isalpha() and fact[:5] in normalized_source:
-                continue
+            if "-" in fact:
+                parts = [p for p in fact.split("-") if p]
+                if parts and all(
+                    (p in normalized_source)
+                    if len(p) < self._cfg.stem_min_length or not any(c.isalpha() for c in p)
+                    else (p in normalized_source or self._stem_word(p) in stems)
+                    for p in parts
+                ):
+                    continue
+            if (
+                len(fact) >= self._cfg.stem_min_length
+                and any(ch.isalpha() for ch in fact)
+            ):
+                stem = self._stem_word(fact)
+                if stem in stems:
+                    continue
+                if len(stem) >= 5 and re.search(
+                    rf"(?<![0-9a-zа-яё]){re.escape(stem)}",
+                    normalized_source,
+                ):
+                    continue
             unmatched.append(fact)
         return tuple(unmatched)
 

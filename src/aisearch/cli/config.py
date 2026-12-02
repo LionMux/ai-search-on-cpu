@@ -32,6 +32,7 @@ class CLIMessagesConfig:
     abstained_header: str = "Отказ от ответа (Abstention Gate):"
     extractive_header: str = "Пограничная зона (дословные фрагменты):"
     sources_indexed_ok: str = "Индексация завершена."
+    settings_restarted_note: str = "LLM-сервер перезапущен из-за изменения n_ctx."
 
 
 DEFAULT_CLI_CONFIG = CLIConfig()

@@ -276,8 +276,12 @@ class _FakeCliFacade:
         workspace_id: str,
         query: str,
         gen_cfg: models.GenerationConfig | None = None,
+        react_mode: bool = False,
+        enable_thinking: bool = False,
     ) -> models.RagResponse:
         self.last_gen_cfg = gen_cfg
+        self.last_react_mode = react_mode
+        self.last_enable_thinking = enable_thinking
         if self.next_response is not None:
             return self.next_response
         if self.abstain_next:
@@ -766,3 +770,170 @@ def test_error_handling_and_formatter_edge_cases(
     assert json.loads(formatters.to_json({"color": _Color.RED}))["color"] == "red"
     with pytest.raises(TypeError, match="not JSON serializable"):
         formatters.to_json({"bad": object()})
+
+
+class _FakeCliFacadeWithSettings(_FakeCliFacade):
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.runtime_settings = models.RuntimeSettings(
+            n_ctx=4096,
+            max_tokens=None,
+            reasoning_budget=512,
+            temperature=0.05,
+            response_style=models.ResponseStyle.COHERENT,
+        )
+        self.last_n_ctx: int | None = None
+
+    def get_runtime_settings(self) -> models.RuntimeSettings:
+        return self.runtime_settings
+
+    def update_runtime_settings(
+        self,
+        *,
+        n_ctx: int | None = None,
+        max_tokens: int | None = None,
+        reasoning_budget: int | None = None,
+        temperature: float | None = None,
+        response_style: str | models.ResponseStyle | None = None,
+    ) -> tuple[models.RuntimeSettings, bool]:
+        self.runtime_settings = models.RuntimeSettings(
+            n_ctx=n_ctx if n_ctx is not None else self.runtime_settings.n_ctx,
+            max_tokens=max_tokens,
+            reasoning_budget=(
+                reasoning_budget
+                if reasoning_budget is not None
+                else self.runtime_settings.reasoning_budget
+            ),
+            temperature=(
+                temperature if temperature is not None else self.runtime_settings.temperature
+            ),
+            response_style=(
+                models.ResponseStyle.normalize(response_style)
+                if response_style is not None
+                else self.runtime_settings.response_style
+            ),
+        )
+        return self.runtime_settings, False
+
+    def ask(
+        self,
+        workspace_id: str,
+        query: str,
+        gen_cfg: models.GenerationConfig | None = None,
+        react_mode: bool = False,
+        enable_thinking: bool = False,
+        n_ctx: int | None = None,
+    ) -> models.RagResponse:
+        self.last_n_ctx = n_ctx
+        return super().ask(
+            workspace_id,
+            query,
+            gen_cfg=gen_cfg,
+            react_mode=react_mode,
+            enable_thinking=enable_thinking,
+        )
+
+
+def test_ask_partial_override_and_style_n_ctx_flags(tmp_path: Path) -> None:
+    facade = _FakeCliFacadeWithSettings(tmp_path)
+
+    # Partial --temperature must not set max_tokens to None
+    assert _run(["--format", "json", "ask", "Вопрос", "--temperature", "0.15"], facade) == 0
+    assert facade.last_gen_cfg is not None
+    assert facade.last_gen_cfg.temperature == 0.15
+    assert facade.last_gen_cfg.max_tokens == 1024
+    assert facade.last_gen_cfg.max_tokens_override is None
+    assert facade.last_gen_cfg.response_style == models.ResponseStyle.COHERENT
+
+    # --style strict, --n-ctx, --reasoning-budget, --reasoning
+    rc = _run(
+        [
+            "--format",
+            "json",
+            "ask",
+            "Вопрос",
+            "--style",
+            "strict",
+            "--n-ctx",
+            "6144",
+            "--reasoning-budget",
+            "256",
+            "--reasoning",
+        ],
+        facade,
+    )
+    assert rc == 0
+    assert facade.last_n_ctx == 6144
+    assert facade.last_gen_cfg is not None
+    assert facade.last_gen_cfg.response_style == models.ResponseStyle.EXTRACTIVE
+    assert facade.last_gen_cfg.reasoning_budget == 256
+    assert facade.last_gen_cfg.suppress_thinking is False
+
+
+def test_settings_cli_and_sqlite_facade_persistence(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from aisearch.application import facade as app_facade
+
+    facade1 = app_facade.ApplicationFacade.create_default(root_dir=tmp_path)
+    try:
+        assert cli_main.run_cli(["--format", "json", "settings", "show"], facade=facade1) == 0
+        shown = json.loads(capsys.readouterr().out)
+        assert shown["settings"]["n_ctx"] == 4096
+        assert shown["settings"]["max_tokens"] is None
+        assert shown["settings"]["response_style"] == "coherent"
+
+        rc_set = cli_main.run_cli(
+            [
+                "--format",
+                "json",
+                "settings",
+                "set",
+                "--n-ctx",
+                "6144",
+                "--max-tokens",
+                "1800",
+                "--reasoning-budget",
+                "256",
+                "--temperature",
+                "0.15",
+                "--style",
+                "extractive",
+            ],
+            facade=facade1,
+        )
+        assert rc_set == 0
+        updated_out = json.loads(capsys.readouterr().out)
+        assert updated_out["settings"]["n_ctx"] == 6144
+        assert updated_out["settings"]["max_tokens"] == 1800
+        assert updated_out["settings"]["reasoning_budget"] == 256
+        assert updated_out["settings"]["temperature"] == 0.15
+        assert updated_out["settings"]["response_style"] == "extractive"
+        assert updated_out["restarted_llm"] is False
+    finally:
+        facade1.shutdown()
+
+    # Re-open from the same SQLite DB to verify persistence
+    facade2 = app_facade.ApplicationFacade.create_default(root_dir=tmp_path)
+    try:
+        persisted = facade2.get_runtime_settings()
+        assert persisted == models.RuntimeSettings(
+            n_ctx=6144,
+            max_tokens=1800,
+            reasoning_budget=256,
+            temperature=0.15,
+            response_style=models.ResponseStyle.EXTRACTIVE,
+        )
+        assert (
+            cli_main.run_cli(
+                ["--format", "table", "settings", "set", "--max-tokens-auto"],
+                facade=facade2,
+            )
+            == 0
+        )
+        table_out = capsys.readouterr().out
+        assert "Auto" in table_out
+        assert facade2.get_runtime_settings().max_tokens is None
+    finally:
+        facade2.shutdown()

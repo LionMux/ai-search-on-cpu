@@ -525,3 +525,198 @@ def test_pdf_preview_renders_pages_and_locates_highlights(tmp_path: Path) -> Non
     assert 0.0 <= rects[0]["x"] <= 100.0
     assert 0.0 <= rects[0]["y"] <= 100.0
     assert rects[0]["w"] > 0.0 and rects[0]["h"] > 0.0
+
+
+class _SettingsStubFacade(_StubFacade):
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        total_ram_mb: int = 16384,
+        llm_running: bool = True,
+    ) -> None:
+        super().__init__(tmp_path)
+        self.total_ram_mb = total_ram_mb
+        self.llm_running = llm_running
+        self.runtime_settings = models.RuntimeSettings()
+        self.recorded_gen_cfgs: list[models.GenerationConfig | None] = []
+
+    def get_hardware_info(self) -> models.HardwareInfo:
+        return models.HardwareInfo(
+            self.total_ram_mb,
+            10000,
+            9000,
+            6,
+            12,
+            True,
+            True,
+            False,
+            True,
+            True,
+            50000,
+        )
+
+    def get_runtime_settings(self) -> models.RuntimeSettings:
+        return self.runtime_settings
+
+    def update_runtime_settings(
+        self,
+        *,
+        n_ctx: int | None = None,
+        max_tokens: int | None | object = ...,
+        reasoning_budget: int | None = None,
+        temperature: float | None = None,
+        response_style: str | models.ResponseStyle | None = None,
+    ) -> tuple[models.RuntimeSettings, bool]:
+        prev_n_ctx = self.runtime_settings.n_ctx
+        eff_max = (
+            self.runtime_settings.max_tokens
+            if max_tokens is ...
+            else (None if max_tokens is None else int(max_tokens))  # type: ignore[arg-type]
+        )
+        updated = models.RuntimeSettings(
+            n_ctx=n_ctx if n_ctx is not None else self.runtime_settings.n_ctx,
+            max_tokens=eff_max,
+            reasoning_budget=(
+                reasoning_budget
+                if reasoning_budget is not None
+                else self.runtime_settings.reasoning_budget
+            ),
+            temperature=(
+                float(temperature)
+                if temperature is not None
+                else self.runtime_settings.temperature
+            ),
+            response_style=(
+                models.ResponseStyle.normalize(response_style)
+                if response_style is not None
+                else self.runtime_settings.response_style
+            ),
+        )
+        self.runtime_settings = updated
+        restarted = self.llm_running and updated.n_ctx != prev_n_ctx
+        return updated, restarted
+
+    def stream_ask(
+        self,
+        workspace_id: str,
+        query: str,
+        cancel: models.CancelToken | None = None,
+        gen_cfg: models.GenerationConfig | None = None,
+        history: Any = (),
+        react_mode: bool = False,
+        enable_thinking: bool = False,
+    ) -> Iterator[models.RagStreamEvent]:
+        self.recorded_gen_cfgs.append(gen_cfg)
+        return super().stream_ask(workspace_id, query, cancel=cancel)
+
+
+def test_ui_settings_get_post_and_state_hydration(tmp_path: Path) -> None:
+    facade = _SettingsStubFacade(tmp_path, total_ram_mb=16384, llm_running=True)
+    app = ui_server.create_app(facade=facade, app_token="tok-settings")  # type: ignore[arg-type]
+    client = TestClient(app)
+    headers = {"X-App-Token": "tok-settings"}
+
+    # /api/state includes serialized settings
+    state = client.get("/api/state", headers=headers).json()
+    assert state["settings"]["n_ctx"] == 4096
+    assert state["settings"]["max_tokens"] is None
+    assert state["settings"]["response_style"] == "coherent"
+    assert state["settings"]["limits"]["allowed_n_ctx"] == [4096, 6144, 8192]
+
+    # GET /api/settings reports low_ram_warning=True on 16GB
+    got = client.get("/api/settings", headers=headers)
+    assert got.status_code == 200
+    got_json = got.json()
+    assert got_json["hw_ram_mb"] == 16384
+    assert got_json["low_ram_warning"] is True
+    assert got_json["settings"]["limits"]["ram_gb"] == 16.0
+
+    # POST /api/settings updates fields and restarts LLM when n_ctx changes
+    upd = client.post(
+        "/api/settings",
+        headers=headers,
+        json={
+            "n_ctx": 6144,
+            "max_tokens": 1800,
+            "reasoning_budget": 1024,
+            "temperature": 0.15,
+            "response_style": "extractive",
+        },
+    )
+    assert upd.status_code == 200
+    upd_json = upd.json()
+    assert upd_json["restarted_llm"] is True
+    assert upd_json["settings"]["n_ctx"] == 6144
+    assert upd_json["settings"]["max_tokens"] == 1800
+    assert upd_json["settings"]["reasoning_budget"] == 1024
+    assert upd_json["settings"]["temperature"] == 0.15
+    assert upd_json["settings"]["response_style"] == "extractive"
+
+    # Switching max_tokens back to Auto (None) without changing n_ctx
+    upd_auto = client.post(
+        "/api/settings",
+        headers=headers,
+        json={"max_tokens_auto": True},
+    )
+    assert upd_auto.status_code == 200
+    assert upd_auto.json()["restarted_llm"] is False
+    assert upd_auto.json()["settings"]["max_tokens"] is None
+
+    # Invalid n_ctx or temperature rejected with 422
+    assert (
+        client.post("/api/settings", headers=headers, json={"n_ctx": 2048}).status_code == 422
+    )
+    assert (
+        client.post("/api/settings", headers=headers, json={"temperature": 2.5}).status_code == 422
+    )
+
+
+def test_ui_settings_conflict_during_active_chat_and_chat_overrides(tmp_path: Path) -> None:
+    facade = _SettingsStubFacade(tmp_path, total_ram_mb=32768, llm_running=True)
+    app = ui_server.create_app(facade=facade, app_token="tok-chat")  # type: ignore[arg-type]
+    client = TestClient(app)
+    headers = {"X-App-Token": "tok-chat"}
+
+    # 32GB machine should not trigger low_ram_warning
+    assert client.get("/api/settings", headers=headers).json()["low_ram_warning"] is False
+
+    # Active chat stream blocks POST /api/settings with 409 Conflict
+    app.state.ui_state.chat_cancel = models.CancelToken()
+    try:
+        conflict = client.post("/api/settings", headers=headers, json={"n_ctx": 8192})
+        assert conflict.status_code == 409
+    finally:
+        app.state.ui_state.chat_cancel = None
+
+    # /api/chat/ask forwards generation overrides and saved runtime settings
+    resp = client.post(
+        "/api/chat/ask",
+        headers=headers,
+        json={
+            "question": "Что сказано в документе?",
+            "enable_thinking": True,
+            "response_style": "extractive",
+            "temperature": 0.25,
+            "max_tokens": 2500,
+            "reasoning_budget": 256,
+        },
+    )
+    assert resp.status_code == 200
+    assert len(facade.recorded_gen_cfgs) == 1
+    cfg = facade.recorded_gen_cfgs[0]
+    assert cfg is not None
+    assert cfg.suppress_thinking is False
+    assert cfg.response_style == models.ResponseStyle.EXTRACTIVE
+    assert cfg.temperature == 0.25
+    assert cfg.max_tokens_override == 2500
+    assert cfg.reasoning_budget == 256
+
+    # HTML & JS assets include settings button, modal, and API calls
+    html = client.get("/").text
+    assert 'id="btn-open-settings"' in html
+    assert 'id="settings-modal-backdrop"' in html
+    assert 'id="setting-n-ctx"' in html
+    assert 'id="setting-ram-warning"' in html
+    app_js = client.get("/static/app.js").text
+    assert '"/api/settings"' in app_js

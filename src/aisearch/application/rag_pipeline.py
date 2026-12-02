@@ -144,6 +144,9 @@ class RagPipeline:
         thresholds = emb_profile.abstention_thresholds
         is_calibrated = emb_profile.is_calibrated and thresholds.is_calibrated
         lang = prompts.detect_query_language(query)
+        response_style = models.ResponseStyle.normalize(
+            gen_cfg.response_style if gen_cfg is not None else self._cfg.default_response_style
+        )
         fts_preview_fn = getattr(self._store, "build_fts_query_preview", None)
 
         def _run_search_step(
@@ -220,6 +223,7 @@ class RagPipeline:
                 target_max_tokens=selection.target_max_tokens if selection else 0,
                 score_cutoff=selection.score_cutoff if selection else 0.0,
                 detail_mode=selection.detail_mode if selection else "concise",
+                response_style=response_style.value,
             )
 
         if react_mode:
@@ -390,6 +394,7 @@ class RagPipeline:
                 answer_floor_threshold=thresholds.answer_floor_threshold,
                 token_budget=token_budget,
                 cfg=adaptive_cfg,
+                response_style=response_style,
             )
             selected = selection.selected
             answer_debug = _make_debug(models.AbstentionDecision.ANSWER, selected, selection)
@@ -401,6 +406,7 @@ class RagPipeline:
                 templates=self._templates,
                 detail_mode=selection.detail_mode,
                 history=history,
+                response_style=response_style,
             )
             messages = self._attach_vision_images(messages, selected, runtime_cfg)
             image_max_tokens = self._resolve_image_token_cost(runtime_cfg)
@@ -443,6 +449,7 @@ class RagPipeline:
                 trace_id=trace_id,
                 state=gen_state,
                 image_max_tokens=image_max_tokens,
+                response_style=response_style,
             )
             yield from self._stream_continuations(
                 base_messages=messages,
@@ -453,6 +460,7 @@ class RagPipeline:
                 trace_id=trace_id,
                 state=gen_state,
                 image_max_tokens=image_max_tokens,
+                response_style=response_style,
             )
             active_cancel.raise_if_cancelled()
         except Exception as exc:
@@ -480,7 +488,9 @@ class RagPipeline:
         finally:
             self._lifecycle.release_phase(models.Phase.CHAT)
 
-        raw_answer = "".join(gen_state.token_chunks).strip()
+        raw_answer = citation_verifier.normalize_citation_brackets(
+            "".join(gen_state.token_chunks).strip()
+        )
         verify_started = time.perf_counter()
         verification = self._verifier.verify(raw_answer, selected)
         verify_ms = (time.perf_counter() - verify_started) * 1000.0
@@ -542,6 +552,8 @@ class RagPipeline:
         runtime_cfg: models.LLMRuntimeConfig,
         gen_cfg: models.GenerationConfig | None = None,
         cancel: models.CancelToken | None = None,
+        react_mode: bool = False,
+        enable_thinking: bool = False,
     ) -> models.RagResponse:
         """Execute stream_ask synchronously and return a complete RagResponse."""
         decision = models.AbstentionDecision.ABSTAIN
@@ -560,6 +572,8 @@ class RagPipeline:
             runtime_cfg=runtime_cfg,
             gen_cfg=gen_cfg,
             cancel=cancel,
+            react_mode=react_mode,
+            enable_thinking=enable_thinking,
         ):
             if event.trace_id:
                 trace_id = event.trace_id
@@ -710,22 +724,37 @@ class RagPipeline:
             else self._cfg.default_reasoning_budget
         )
         if gen_cfg is not None:
-            suppress = gen_cfg.suppress_thinking
+            suppress = gen_cfg.suppress_thinking and not enable_thinking
             base_temp = gen_cfg.temperature
             base_top_p = gen_cfg.top_p
             base_stops = gen_cfg.stop_sequences
-            desired_tokens = gen_cfg.max_tokens
+            base_style = models.ResponseStyle.normalize(gen_cfg.response_style)
             raw_reasoning = (
                 gen_cfg.reasoning_budget
-                if gen_cfg.reasoning_budget is not None and gen_cfg.reasoning_budget > 0
+                if gen_cfg.reasoning_budget is not None and gen_cfg.reasoning_budget >= 0
                 else runtime_budget
             )
+            if gen_cfg.max_tokens_override is not None:
+                desired_tokens = (
+                    gen_cfg.max_tokens_override + raw_reasoning
+                    if not suppress
+                    else gen_cfg.max_tokens_override
+                )
+            elif gen_cfg.max_tokens != models.GenerationConfig.max_tokens:
+                desired_tokens = gen_cfg.max_tokens
+            else:
+                desired_tokens = (
+                    selection.target_max_tokens + raw_reasoning
+                    if not suppress
+                    else selection.target_max_tokens
+                )
         else:
             default_gen = models.GenerationConfig()
             suppress = not enable_thinking
             base_temp = default_gen.temperature
             base_top_p = default_gen.top_p
             base_stops = default_gen.stop_sequences
+            base_style = self._cfg.default_response_style
             raw_reasoning = runtime_budget
             desired_tokens = (
                 selection.target_max_tokens + raw_reasoning
@@ -740,7 +769,7 @@ class RagPipeline:
             image_max_tokens=image_max_tokens,
         )
         effective_reasoning: int | None = None
-        if not suppress:
+        if not suppress and raw_reasoning > 0:
             if clamped_max_tokens > self._cfg.min_answer_tokens:
                 max_reasoning_share = clamped_max_tokens - self._cfg.min_answer_tokens
                 effective_reasoning = max(1, min(raw_reasoning, max_reasoning_share))
@@ -754,6 +783,8 @@ class RagPipeline:
             stop_sequences=base_stops,
             suppress_thinking=suppress,
             reasoning_budget=effective_reasoning,
+            max_tokens_override=gen_cfg.max_tokens_override if gen_cfg is not None else None,
+            response_style=base_style,
         )
 
     @staticmethod
@@ -875,6 +906,7 @@ class RagPipeline:
         trace_id: str,
         state: _GenerationState,
         image_max_tokens: int = 0,
+        response_style: models.ResponseStyle = models.ResponseStyle.COHERENT,
     ) -> Iterator[models.RagStreamEvent]:
         """Run Pass 2 answer generation with suppress_thinking=True after thought eviction."""
         decision = state.eviction_decision
@@ -888,6 +920,7 @@ class RagPipeline:
             compact_plan=decision.compact_plan,
             language=lang,
             templates=self._templates,
+            response_style=response_style,
         )
         evicted_max_tokens = self._available_output_tokens(
             evicted_messages,
@@ -901,6 +934,7 @@ class RagPipeline:
             stop_sequences=pass1_gen.stop_sequences,
             suppress_thinking=True,
             reasoning_budget=None,
+            response_style=response_style,
         )
 
         yield models.RagStreamEvent(
@@ -950,6 +984,7 @@ class RagPipeline:
         trace_id: str,
         state: _GenerationState,
         image_max_tokens: int = 0,
+        response_style: models.ResponseStyle = models.ResponseStyle.COHERENT,
     ) -> Iterator[models.RagStreamEvent]:
         """Run transparent continuation passes when answer generation hits finish_reason=length."""
         guard_cfg = self._thinking_guard_cfg
@@ -972,6 +1007,7 @@ class RagPipeline:
                 language=lang,
                 templates=self._templates,
                 tail_chars=guard_cfg.continuation_tail_chars,
+                response_style=response_style,
             )
             cont_max_tokens = self._available_output_tokens(
                 cont_messages,
@@ -985,6 +1021,7 @@ class RagPipeline:
                 stop_sequences=pass1_gen.stop_sequences,
                 suppress_thinking=True,
                 reasoning_budget=None,
+                response_style=response_style,
             )
 
             probe_limit = guard_cfg.overlap_probe_chars

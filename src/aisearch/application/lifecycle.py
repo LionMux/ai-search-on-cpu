@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import multiprocessing
 import threading
 from collections.abc import Callable, Iterator
@@ -15,6 +16,7 @@ from aisearch.domain import models
 from aisearch.ports import interfaces
 
 _T = TypeVar("_T")
+_LOGGER = logging.getLogger(__name__)
 
 
 class InsufficientRAMError(RuntimeError):
@@ -164,12 +166,66 @@ class DefaultModelLifecycleManager:
             raise RuntimeError("LLMProvider не настроен в ModelLifecycleManager.")
         with self._lock:
             if self._llm.is_running() and self._llm.active_model_id() == profile.model_id:
+                active_cfg = self._get_active_llm_runtime_config()
+                if active_cfg is None or active_cfg.n_ctx == runtime_cfg.n_ctx:
+                    return
+                _LOGGER.info(
+                    "Restarting LLM '%s' due to n_ctx change: %d -> %d",
+                    profile.model_id,
+                    active_cfg.n_ctx,
+                    runtime_cfg.n_ctx,
+                )
+                self._llm.stop()
+                self._assert_ram_budget(self._estimate_llm_ram_mb(profile, runtime_cfg))
+                self._llm.start(profile, runtime_cfg)
                 return
             if self._llm.is_running():
                 self._llm.stop()
 
-            self._assert_ram_budget(profile.estimated_ram_mb)
+            self._assert_ram_budget(self._estimate_llm_ram_mb(profile, runtime_cfg))
             self._llm.start(profile, runtime_cfg)
+
+    def restart_llm_if_n_ctx_changed(
+        self,
+        profile: models.ModelProfile,
+        runtime_cfg: models.LLMRuntimeConfig,
+    ) -> bool:
+        """Restart an already running LLM if its active n_ctx differs from runtime_cfg.n_ctx."""
+        if self._llm is None:
+            return False
+        with self._lock:
+            if not self._llm.is_running() or self._llm.active_model_id() != profile.model_id:
+                return False
+            active_cfg = self._get_active_llm_runtime_config()
+            if active_cfg is not None and active_cfg.n_ctx != runtime_cfg.n_ctx:
+                _LOGGER.info(
+                    "Restarting active LLM '%s' due to settings n_ctx change: %d -> %d",
+                    profile.model_id,
+                    active_cfg.n_ctx,
+                    runtime_cfg.n_ctx,
+                )
+                self._llm.stop()
+                self._assert_ram_budget(self._estimate_llm_ram_mb(profile, runtime_cfg))
+                self._llm.start(profile, runtime_cfg)
+                return True
+            return False
+
+    def _get_active_llm_runtime_config(self) -> models.LLMRuntimeConfig | None:
+        if isinstance(self._llm, interfaces.RuntimeConfigAwareLLMProvider):
+            return self._llm.active_runtime_config()
+        return None
+
+    def _estimate_llm_ram_mb(
+        self,
+        profile: models.ModelProfile,
+        runtime_cfg: models.LLMRuntimeConfig,
+    ) -> int:
+        base_ctx = max(1, self._cfg.base_n_ctx)
+        kv_extra_mb = max(
+            0,
+            (runtime_cfg.n_ctx - base_ctx) * self._cfg.kv_cache_extra_mb_per_4k // base_ctx,
+        )
+        return profile.estimated_ram_mb + kv_extra_mb
 
     def ensure_embedder_ready(self, embedder: interfaces.EmbeddingProvider) -> None:
         """Ensure the requested embedding provider is ready within EffectiveRAMBudget."""

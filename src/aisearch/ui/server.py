@@ -15,7 +15,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import unquote
 
 import fastapi
@@ -58,6 +58,45 @@ class AskRequest(BaseModel):
     chat_id: str | None = None
     react_mode: bool = False
     enable_thinking: bool = False
+    response_style: str | None = None
+    temperature: float | None = Field(
+        default=None,
+        ge=core_config.MIN_TEMPERATURE,
+        le=core_config.MAX_TEMPERATURE,
+    )
+    max_tokens: int | None = Field(
+        default=None,
+        ge=core_config.MIN_MAX_TOKENS,
+        le=core_config.MAX_MAX_TOKENS,
+    )
+    reasoning_budget: int | None = Field(
+        default=None,
+        ge=core_config.MIN_REASONING_BUDGET,
+        le=core_config.MAX_REASONING_BUDGET,
+    )
+
+
+class UpdateSettingsRequest(BaseModel):
+    """Request body for updating persisted runtime and generation settings."""
+
+    n_ctx: Literal[4096, 6144, 8192] | None = None
+    max_tokens: int | None = Field(
+        default=None,
+        ge=core_config.MIN_MAX_TOKENS,
+        le=core_config.MAX_MAX_TOKENS,
+    )
+    max_tokens_auto: bool = False
+    reasoning_budget: int | None = Field(
+        default=None,
+        ge=core_config.MIN_REASONING_BUDGET,
+        le=core_config.MAX_REASONING_BUDGET,
+    )
+    temperature: float | None = Field(
+        default=None,
+        ge=core_config.MIN_TEMPERATURE,
+        le=core_config.MAX_TEMPERATURE,
+    )
+    response_style: Literal["coherent", "extractive", "strict"] | None = None
 
 
 class CreateChatRequest(BaseModel):
@@ -178,12 +217,22 @@ def _build_state_payload(state: _UIAppState) -> dict[str, Any]:
 
     max_workers = 4
     default_workers = 2
+    hw_ram_mb = 0
     with contextlib.suppress(Exception):
         hw = state.facade.get_hardware_info()
+        hw_ram_mb = hw.total_ram_mb
         max_workers = max(1, min(hw.physical_cores, 8))
         default_workers = (
             min(3, max_workers) if hw.total_ram_mb >= 24000 else min(2, max_workers)
         )
+
+    settings_payload: dict[str, Any] | None = None
+    if hasattr(state.facade, "get_runtime_settings"):
+        with contextlib.suppress(Exception):
+            settings_payload = serializers.serialize_settings(
+                state.facade.get_runtime_settings(),
+                hw_ram_mb,
+            )
 
     chats_payload: list[dict[str, Any]] = []
     if hasattr(state.facade, "list_chats"):
@@ -229,6 +278,7 @@ def _build_state_payload(state: _UIAppState) -> dict[str, Any]:
             "max_workers": max_workers,
             "default_workers": default_workers,
         },
+        **({"settings": settings_payload} if settings_payload is not None else {}),
     }
 
 
@@ -755,6 +805,16 @@ def _register_streaming_routes(
 
     @app.post("/api/chat/ask", dependencies=[auth_dep])
     async def chat_ask(req: AskRequest) -> StreamingResponse:
+        requested_style: models.ResponseStyle | None = None
+        if req.response_style is not None:
+            try:
+                requested_style = models.ResponseStyle.normalize(req.response_style)
+            except ValueError as exc:
+                raise fastapi.HTTPException(
+                    status_code=fastapi.status.HTTP_400_BAD_REQUEST,
+                    detail=str(exc),
+                ) from exc
+
         with state.lock:
             if state.chat_cancel is not None:
                 raise fastapi.HTTPException(
@@ -847,6 +907,50 @@ def _register_streaming_routes(
                     ask_kwargs["react_mode"] = req.react_mode
                 if "enable_thinking" in sig_params:
                     ask_kwargs["enable_thinking"] = req.enable_thinking
+                has_overrides = any(
+                    val is not None
+                    for val in (
+                        requested_style,
+                        req.temperature,
+                        req.max_tokens,
+                        req.reasoning_budget,
+                    )
+                )
+                has_saved = hasattr(state.facade, "get_runtime_settings")
+                if "gen_cfg" in sig_params and (has_overrides or has_saved):
+                    saved_settings = (
+                        state.facade.get_runtime_settings()
+                        if has_saved
+                        else models.RuntimeSettings()
+                    )
+                    eff_style = (
+                        requested_style
+                        if requested_style is not None
+                        else saved_settings.response_style
+                    )
+                    eff_temp = (
+                        req.temperature
+                        if req.temperature is not None
+                        else saved_settings.temperature
+                    )
+                    eff_max = (
+                        req.max_tokens
+                        if req.max_tokens is not None
+                        else saved_settings.max_tokens
+                    )
+                    eff_budget = (
+                        req.reasoning_budget
+                        if req.reasoning_budget is not None
+                        else saved_settings.reasoning_budget
+                    )
+                    ask_kwargs["gen_cfg"] = models.GenerationConfig(
+                        temperature=eff_temp,
+                        max_tokens=eff_max or 1024,
+                        max_tokens_override=eff_max,
+                        suppress_thinking=not req.enable_thinking,
+                        reasoning_budget=eff_budget,
+                        response_style=eff_style,
+                    )
                 for ev in state.facade.stream_ask(ws_id, req.question, **ask_kwargs):
                     debug_payload = serializers.serialize_retrieval_debug(ev.retrieval_debug)
                     if ev.event_type == "status":
@@ -1299,6 +1403,84 @@ def _register_db_and_model_routes(
         )
 
 
+def _probe_hw_ram_mb(state: _UIAppState) -> int:
+    with contextlib.suppress(Exception):
+        return int(state.facade.get_hardware_info().total_ram_mb)
+    return 0
+
+
+def _register_settings_routes(
+    app: fastapi.FastAPI,
+    state: _UIAppState,
+    auth_dep: Any,
+) -> None:
+    @app.get("/api/settings", dependencies=[auth_dep])
+    def get_settings() -> dict[str, Any]:
+        hw_ram_mb = _probe_hw_ram_mb(state)
+        settings = (
+            state.facade.get_runtime_settings()
+            if hasattr(state.facade, "get_runtime_settings")
+            else models.RuntimeSettings()
+        )
+        low_ram_warning = 0 < hw_ram_mb <= state.server_cfg.low_ram_warning_threshold_mb
+        return {
+            "settings": serializers.serialize_settings(settings, hw_ram_mb),
+            "hw_ram_mb": hw_ram_mb,
+            "low_ram_warning": low_ram_warning,
+            "ram_warning_text": state.messages.settings_ram_warning_16gb,
+        }
+
+    @app.post("/api/settings", dependencies=[auth_dep])
+    async def update_settings(req: UpdateSettingsRequest) -> dict[str, Any]:
+        with state.lock:
+            if state.chat_cancel is not None:
+                raise fastapi.HTTPException(
+                    status_code=fastapi.status.HTTP_409_CONFLICT,
+                    detail=state.messages.settings_conflict_chat_active,
+                )
+
+        if not hasattr(state.facade, "update_runtime_settings"):
+            raise fastapi.HTTPException(
+                status_code=fastapi.status.HTTP_501_NOT_IMPLEMENTED,
+                detail="Текущий бэкенд не поддерживает сохранение настроек.",
+            )
+
+        update_kwargs: dict[str, Any] = {}
+        if req.n_ctx is not None:
+            update_kwargs["n_ctx"] = req.n_ctx
+        if req.max_tokens_auto:
+            update_kwargs["max_tokens"] = None
+        elif req.max_tokens is not None:
+            update_kwargs["max_tokens"] = req.max_tokens
+        if req.reasoning_budget is not None:
+            update_kwargs["reasoning_budget"] = req.reasoning_budget
+        if req.temperature is not None:
+            update_kwargs["temperature"] = req.temperature
+        if req.response_style is not None:
+            update_kwargs["response_style"] = req.response_style
+
+        try:
+            updated, restarted = await asyncio.to_thread(
+                lambda: state.facade.update_runtime_settings(**update_kwargs)
+            )
+        except (ValueError, lifecycle.InsufficientRAMError) as exc:
+            raise fastapi.HTTPException(
+                status_code=fastapi.status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+
+        hw_ram_mb = _probe_hw_ram_mb(state)
+        return {
+            "settings": serializers.serialize_settings(updated, hw_ram_mb),
+            "restarted_llm": restarted,
+            "message": (
+                state.messages.settings_saved_restarted
+                if restarted
+                else state.messages.settings_saved
+            ),
+        }
+
+
 def create_app(
     facade: app_facade.ApplicationFacade,
     app_token: str | None = None,
@@ -1380,6 +1562,7 @@ def create_app(
     _register_workspace_routes(app, state, auth_dep)
     _register_streaming_routes(app, state, auth_dep)
     _register_db_and_model_routes(app, state, auth_dep)
+    _register_settings_routes(app, state, auth_dep)
 
     if server_cfg.static_dir.is_dir():
         app.mount("/static", StaticFiles(directory=str(server_cfg.static_dir)), name="static")

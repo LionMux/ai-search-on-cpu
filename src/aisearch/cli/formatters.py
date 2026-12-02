@@ -259,3 +259,31 @@ def format_trace(trace: models.QueryTrace | None, output_format: str) -> str:
             )
         )
     return "\n".join(lines)
+
+
+def format_runtime_settings(
+    settings: models.RuntimeSettings,
+    output_format: str,
+    restarted_llm: bool | None = None,
+) -> str:
+    """Format RuntimeSettings for `aisearch-cli settings show|set`."""
+    if output_format == "json":
+        payload: dict[str, Any] = {"settings": settings}
+        if restarted_llm is not None:
+            payload["restarted_llm"] = restarted_llm
+        return to_json(payload)
+    rows = [
+        ["n_ctx", str(settings.n_ctx)],
+        ["max_tokens", str(settings.max_tokens) if settings.max_tokens is not None else "Auto"],
+        ["reasoning_budget", str(settings.reasoning_budget)],
+        ["temperature", f"{settings.temperature:.2f}"],
+        ["response_style", settings.response_style.value],
+    ]
+    out = render_table(
+        ["Setting", "Value"],
+        rows,
+        cli_config.DEFAULT_CLI_CONFIG.max_table_cell_chars,
+    )
+    if restarted_llm:
+        out = f"{out}\n{cli_config.DEFAULT_CLI_MESSAGES.settings_restarted_note}"
+    return out

@@ -475,6 +475,12 @@ class LlamaServerLLMProvider:
         active = self._server.active_model
         return active.model_id if active is not None else None
 
+    def active_runtime_config(self) -> models.LLMRuntimeConfig | None:
+        """Return the LLMRuntimeConfig active on the running server, if any."""
+        if self._external_base_url is not None:
+            return self._external_runtime_cfg
+        return self._server.active_runtime_cfg
+
     def recent_logs(self) -> list[str]:
         """Return recent stdout/stderr lines from the managed llama-server process."""
         return self._server.recent_logs()

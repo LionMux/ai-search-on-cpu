@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import json
 import shutil
 from collections.abc import Iterator, Sequence
 from datetime import datetime
@@ -22,6 +23,13 @@ from aisearch.core import chunker, citation_verifier, prompts
 from aisearch.core import config as core_config
 from aisearch.domain import models
 from aisearch.ports import interfaces
+
+
+class _UnsetType:
+    """Sentinel type distinguishing omitted arguments from explicit None."""
+
+
+_UNSET = _UnsetType()
 
 
 class ApplicationFacade:
@@ -54,6 +62,7 @@ class ApplicationFacade:
         self._rag = rag
         self._models = model_mgr
         self._trace_logger = trace_log
+        self._fallback_runtime_settings = models.RuntimeSettings()
         self._store.initialize()
 
     @classmethod
@@ -440,20 +449,34 @@ class ApplicationFacade:
         history: Sequence[models.ChatMessage] = (),
         react_mode: bool = False,
         enable_thinking: bool = False,
+        n_ctx: int | None = None,
     ) -> Iterator[models.RagStreamEvent]:
         """Stream RAG search/abstention/generation/verification events."""
         ws = self._require_workspace(workspace_id)
         emb_profile = self._models.get_embedding_profile(ws.active_embedding_model_id)
         embedder = self._models.create_embedding_provider(emb_profile)
         llm_profile = self._models.get_llm_profile(ws.active_llm_model_id)
-        runtime_cfg = self._models.build_llm_runtime_config(llm_profile)
+        settings = self.get_runtime_settings()
+        runtime_cfg = self._models.build_llm_runtime_config(
+            llm_profile,
+            n_ctx=n_ctx if n_ctx is not None else settings.n_ctx,
+            reasoning_budget=settings.reasoning_budget,
+        )
+        effective_gen_cfg = gen_cfg or models.GenerationConfig(
+            temperature=settings.temperature,
+            max_tokens=settings.max_tokens or 1024,
+            max_tokens_override=settings.max_tokens,
+            suppress_thinking=not enable_thinking,
+            reasoning_budget=settings.reasoning_budget,
+            response_style=settings.response_style,
+        )
         return self._rag.stream_ask(
             workspace=ws,
             query=query,
             embedder=embedder,
             llm_profile=llm_profile,
             runtime_cfg=runtime_cfg,
-            gen_cfg=gen_cfg,
+            gen_cfg=effective_gen_cfg,
             cancel=cancel,
             history=history,
             react_mode=react_mode,
@@ -466,21 +489,39 @@ class ApplicationFacade:
         query: str,
         cancel: models.CancelToken | None = None,
         gen_cfg: models.GenerationConfig | None = None,
+        react_mode: bool = False,
+        enable_thinking: bool = False,
+        n_ctx: int | None = None,
     ) -> models.RagResponse:
         """Execute a synchronous factual RAG query and return a complete RagResponse."""
         ws = self._require_workspace(workspace_id)
         emb_profile = self._models.get_embedding_profile(ws.active_embedding_model_id)
         embedder = self._models.create_embedding_provider(emb_profile)
         llm_profile = self._models.get_llm_profile(ws.active_llm_model_id)
-        runtime_cfg = self._models.build_llm_runtime_config(llm_profile)
+        settings = self.get_runtime_settings()
+        runtime_cfg = self._models.build_llm_runtime_config(
+            llm_profile,
+            n_ctx=n_ctx if n_ctx is not None else settings.n_ctx,
+            reasoning_budget=settings.reasoning_budget,
+        )
+        effective_gen_cfg = gen_cfg or models.GenerationConfig(
+            temperature=settings.temperature,
+            max_tokens=settings.max_tokens or 1024,
+            max_tokens_override=settings.max_tokens,
+            suppress_thinking=not enable_thinking,
+            reasoning_budget=settings.reasoning_budget,
+            response_style=settings.response_style,
+        )
         return self._rag.ask(
             workspace=ws,
             query=query,
             embedder=embedder,
             llm_profile=llm_profile,
             runtime_cfg=runtime_cfg,
-            gen_cfg=gen_cfg,
+            gen_cfg=effective_gen_cfg,
             cancel=cancel,
+            react_mode=react_mode,
+            enable_thinking=enable_thinking,
         )
 
     # ------------------------------------------------------------------
@@ -601,6 +642,200 @@ class ApplicationFacade:
     # ------------------------------------------------------------------
     # Hardware & Model Management
     # ------------------------------------------------------------------
+
+    def get_runtime_settings(self) -> models.RuntimeSettings:
+        """Load persisted RuntimeSettings or return defaults when missing/corrupt."""
+        if not isinstance(self._store, interfaces.SettingsStore):
+            return self._fallback_runtime_settings
+        raw = self._store.get_app_setting(self._app_cfg.rag.runtime_settings_key)
+        if not raw:
+            return self._fallback_runtime_settings
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return models.RuntimeSettings()
+        if not isinstance(data, dict):
+            return models.RuntimeSettings()
+
+        defaults = models.RuntimeSettings()
+        raw_n_ctx = data.get("n_ctx")
+        n_ctx = (
+            raw_n_ctx
+            if isinstance(raw_n_ctx, int)
+            and not isinstance(raw_n_ctx, bool)
+            and raw_n_ctx in core_config.ALLOWED_N_CTX
+            else defaults.n_ctx
+        )
+        raw_max_tokens = data.get("max_tokens")
+        max_tokens = (
+            raw_max_tokens
+            if isinstance(raw_max_tokens, int)
+            and not isinstance(raw_max_tokens, bool)
+            and core_config.MIN_MAX_TOKENS <= raw_max_tokens <= core_config.MAX_MAX_TOKENS
+            else None
+        )
+        raw_budget = data.get("reasoning_budget")
+        reasoning_budget = (
+            raw_budget
+            if isinstance(raw_budget, int)
+            and not isinstance(raw_budget, bool)
+            and core_config.MIN_REASONING_BUDGET
+            <= raw_budget
+            <= core_config.MAX_REASONING_BUDGET
+            else defaults.reasoning_budget
+        )
+        raw_temp = data.get("temperature")
+        temperature = (
+            float(raw_temp)
+            if isinstance(raw_temp, (int, float))
+            and not isinstance(raw_temp, bool)
+            and core_config.MIN_TEMPERATURE <= float(raw_temp) <= core_config.MAX_TEMPERATURE
+            else defaults.temperature
+        )
+        try:
+            response_style = models.ResponseStyle.normalize(data.get("response_style"))
+        except ValueError:
+            response_style = defaults.response_style
+
+        return models.RuntimeSettings(
+            n_ctx=n_ctx,
+            max_tokens=max_tokens,
+            reasoning_budget=reasoning_budget,
+            temperature=temperature,
+            response_style=response_style,
+        )
+
+    def update_runtime_settings(
+        self,
+        *,
+        n_ctx: int | None = None,
+        max_tokens: int | None | _UnsetType = _UNSET,
+        reasoning_budget: int | None = None,
+        temperature: float | None = None,
+        response_style: str | models.ResponseStyle | None = None,
+    ) -> tuple[models.RuntimeSettings, bool]:
+        """Validate, persist RuntimeSettings, and restart running LLM if n_ctx changed."""
+        current = self.get_runtime_settings()
+
+        if n_ctx is not None:
+            if (
+                not isinstance(n_ctx, int)
+                or isinstance(n_ctx, bool)
+                or n_ctx not in core_config.ALLOWED_N_CTX
+            ):
+                raise ValueError(
+                    f"Недопустимое значение n_ctx={n_ctx}; разрешены {core_config.ALLOWED_N_CTX}."
+                )
+            new_n_ctx = n_ctx
+        else:
+            new_n_ctx = current.n_ctx
+
+        if not isinstance(max_tokens, _UnsetType):
+            if max_tokens is None:
+                new_max_tokens: int | None = None
+            elif (
+                not isinstance(max_tokens, int)
+                or isinstance(max_tokens, bool)
+                or not (core_config.MIN_MAX_TOKENS <= max_tokens <= core_config.MAX_MAX_TOKENS)
+            ):
+                raise ValueError(
+                    f"max_tokens должен быть в диапазоне "
+                    f"[{core_config.MIN_MAX_TOKENS}, {core_config.MAX_MAX_TOKENS}] или None."
+                )
+            else:
+                new_max_tokens = max_tokens
+        else:
+            new_max_tokens = current.max_tokens
+
+        if reasoning_budget is not None:
+            if (
+                not isinstance(reasoning_budget, int)
+                or isinstance(reasoning_budget, bool)
+                or not (
+                    core_config.MIN_REASONING_BUDGET
+                    <= reasoning_budget
+                    <= core_config.MAX_REASONING_BUDGET
+                )
+            ):
+                raise ValueError(
+                    f"reasoning_budget должен быть в диапазоне "
+                    f"[{core_config.MIN_REASONING_BUDGET}, {core_config.MAX_REASONING_BUDGET}]."
+                )
+            new_reasoning_budget = reasoning_budget
+        else:
+            new_reasoning_budget = current.reasoning_budget
+
+        if temperature is not None:
+            if (
+                not isinstance(temperature, (int, float))
+                or isinstance(temperature, bool)
+                or not (
+                    core_config.MIN_TEMPERATURE
+                    <= float(temperature)
+                    <= core_config.MAX_TEMPERATURE
+                )
+            ):
+                raise ValueError(
+                    f"temperature должна быть в диапазоне "
+                    f"[{core_config.MIN_TEMPERATURE}, {core_config.MAX_TEMPERATURE}]."
+                )
+            new_temperature = float(temperature)
+        else:
+            new_temperature = current.temperature
+
+        new_style = (
+            models.ResponseStyle.normalize(response_style)
+            if response_style is not None
+            else current.response_style
+        )
+
+        updated = models.RuntimeSettings(
+            n_ctx=new_n_ctx,
+            max_tokens=new_max_tokens,
+            reasoning_budget=new_reasoning_budget,
+            temperature=new_temperature,
+            response_style=new_style,
+        )
+        self._fallback_runtime_settings = updated
+        if isinstance(self._store, interfaces.SettingsStore):
+            payload = json.dumps(
+                {
+                    "n_ctx": updated.n_ctx,
+                    "max_tokens": updated.max_tokens,
+                    "reasoning_budget": updated.reasoning_budget,
+                    "temperature": updated.temperature,
+                    "response_style": updated.response_style.value,
+                },
+                ensure_ascii=False,
+            )
+            self._store.set_app_setting(self._app_cfg.rag.runtime_settings_key, payload)
+
+        restarted = False
+        if updated.n_ctx != current.n_ctx and self._llm.is_running():
+            llm_profile = self._resolve_active_llm_profile()
+            if llm_profile is not None:
+                runtime_cfg = self._models.build_llm_runtime_config(
+                    llm_profile,
+                    n_ctx=updated.n_ctx,
+                    reasoning_budget=updated.reasoning_budget,
+                )
+                restarted = self._lifecycle.restart_llm_if_n_ctx_changed(llm_profile, runtime_cfg)
+        return updated, restarted
+
+    def _resolve_active_llm_profile(self) -> models.ModelProfile | None:
+        active_id = self._llm.active_model_id()
+        if active_id is not None:
+            try:
+                return self._models.get_llm_profile(active_id)
+            except KeyError:
+                pass
+        global_ws = self._store.get_workspace(core_config.DEFAULT_WORKSPACE_ID)
+        if global_ws is not None and global_ws.active_llm_model_id:
+            try:
+                return self._models.get_llm_profile(global_ws.active_llm_model_id)
+            except KeyError:
+                pass
+        return None
 
     def get_hardware_info(self) -> models.HardwareInfo:
         """Probe system RAM, physical P-cores, AVX2 compatibility, and disk space."""

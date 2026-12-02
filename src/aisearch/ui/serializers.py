@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from aisearch.adapters.embeddings import config as emb_config
+from aisearch.core import config as core_config
 from aisearch.domain import models
 from aisearch.ui import config as ui_config
 
@@ -336,6 +337,30 @@ def serialize_retrieval_debug(
         "target_max_tokens": debug.target_max_tokens,
         "score_cutoff": debug.score_cutoff,
         "detail_mode": debug.detail_mode,
+        "response_style": getattr(debug, "response_style", models.ResponseStyle.COHERENT.value),
+    }
+
+
+def serialize_settings(
+    settings: models.RuntimeSettings,
+    hw_ram_mb: int = 0,
+) -> dict[str, Any]:
+    """Serialize RuntimeSettings and allowed options for UI controls."""
+    ram_gb = round(hw_ram_mb / 1024, 1) if hw_ram_mb > 0 else 0.0
+    return {
+        "n_ctx": settings.n_ctx,
+        "max_tokens": settings.max_tokens,
+        "reasoning_budget": settings.reasoning_budget,
+        "temperature": settings.temperature,
+        "response_style": settings.response_style.value,
+        "limits": {
+            "allowed_n_ctx": list(core_config.ALLOWED_N_CTX),
+            "response_styles": [
+                models.ResponseStyle.COHERENT.value,
+                models.ResponseStyle.EXTRACTIVE.value,
+            ],
+            "ram_gb": ram_gb,
+        },
     }
 
 

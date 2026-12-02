@@ -866,3 +866,93 @@ def test_whitespace_delta_does_not_disable_loop_eviction() -> None:
     assert events[-1].text == "Частота процессора равна 3600 МГц [10]."
     assert events[-1].verification is not None
     assert events[-1].verification.verdict == models.VerificationVerdict.VERIFIED
+
+
+def test_max_tokens_override_vs_adaptive_auto_and_thinking_toggle() -> None:
+    candidate = _make_candidate(10, "Напряжение сети 220 В, частота 50 Гц.")
+    done = models.TokenDelta(
+        text="Напряжение сети равно 220 В [10].",
+        is_finished=True,
+        finish_reason="stop",
+    )
+    pipeline, llm, _, ws, embedder, llm_profile, _ = _make_harness(
+        candidates=[candidate],
+        scripts=[[done], [done]],
+    )
+    rt_8k = models.LLMRuntimeConfig(n_ctx=8192, reasoning_budget=512)
+
+    # Auto mode (max_tokens_override=None) with custom temperature & enable_thinking=True
+    events_auto = list(
+        pipeline.stream_ask(
+            workspace=ws,
+            query="Какое напряжение сети?",
+            embedder=embedder,
+            llm_profile=llm_profile,
+            runtime_cfg=rt_8k,
+            gen_cfg=models.GenerationConfig(
+                temperature=0.15,
+                max_tokens_override=None,
+                suppress_thinking=True,
+                response_style=models.ResponseStyle.COHERENT,
+            ),
+            enable_thinking=True,
+        )
+    )
+    _, gen_auto = llm.calls[0]
+    assert gen_auto.suppress_thinking is False
+    assert gen_auto.max_tokens > 1024
+    assert events_auto[-1].retrieval_debug is not None
+    assert events_auto[-1].retrieval_debug.response_style == "coherent"
+
+    # Explicit max_tokens_override caps output and extractive style is propagated
+    events_ext = list(
+        pipeline.stream_ask(
+            workspace=ws,
+            query="Какое напряжение сети?",
+            embedder=embedder,
+            llm_profile=llm_profile,
+            runtime_cfg=rt_8k,
+            gen_cfg=models.GenerationConfig(
+                temperature=0.05,
+                max_tokens=200,
+                max_tokens_override=200,
+                suppress_thinking=True,
+                response_style=models.ResponseStyle.EXTRACTIVE,
+            ),
+            enable_thinking=False,
+        )
+    )
+    _, gen_ext = llm.calls[1]
+    assert gen_ext.suppress_thinking is True
+    assert gen_ext.max_tokens == 200
+    assert events_ext[-1].retrieval_debug is not None
+    assert events_ext[-1].retrieval_debug.response_style == "extractive"
+
+
+def test_pipeline_normalizes_comma_citations_before_verification() -> None:
+    c10 = _make_candidate(10, "Бюджет проекта Альфа составляет 1500000 рублей.")
+    c11 = _make_candidate(11, "Срок завершения проекта Альфа — 31.12.2026.")
+    done = models.TokenDelta(
+        text="Бюджет проекта Альфа составляет 1500000 рублей со сроком до 31.12.2026 [10, 11].",
+        is_finished=True,
+        finish_reason="stop",
+    )
+    pipeline, _, _, ws, embedder, llm_profile, rt = _make_harness(
+        candidates=[c10, c11],
+        scripts=[[done]],
+    )
+    events = list(
+        pipeline.stream_ask(
+            workspace=ws,
+            query="Каковы бюджет и срок проекта Альфа?",
+            embedder=embedder,
+            llm_profile=llm_profile,
+            runtime_cfg=rt,
+            enable_thinking=False,
+        )
+    )
+    verif = events[-1]
+    assert verif.event_type == "verification"
+    assert "[10][11]" in verif.text
+    assert verif.verification is not None
+    assert verif.verification.verdict == models.VerificationVerdict.VERIFIED

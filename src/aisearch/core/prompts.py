@@ -33,12 +33,70 @@ class PromptTemplates:
         "\n7. Вопрос требует развёрнутого объяснения: раскрой все этапы, условия, формулы "
         "и ограничения из предоставленных фрагментов, структурируя ответ списками."
     )
+    detailed_hint_coherent_ru: str = (
+        "\n7. Вопрос требует развёрнутого объяснения: последовательно и подробно раскрой "
+        "все этапы, условия, формулы и ограничения в связных аналитических абзацах."
+    )
     concise_hint_ru: str = "\n7. Отвечай чётко, по делу и без лишних вступлений."
     detailed_hint_en: str = (
         "\n7. Provide a thorough, structured explanation covering all steps, conditions, "
         "formulas, and limits present in the excerpts."
     )
+    detailed_hint_coherent_en: str = (
+        "\n7. Provide a thorough, connected explanation covering all steps, conditions, "
+        "formulas, and limits in well-structured analytical paragraphs."
+    )
     concise_hint_en: str = "\n7. Be concise and direct."
+    system_coherent_ru: str = (
+        "Ты точный аналитический ассистент по локальным документам. "
+        "Отвечай ТОЛЬКО на основе предоставленных фрагментов контекста.\n"
+        "Правила синтеза и достоверности:\n"
+        "1. Пиши связной нейтральной прозой (цельными аналитическими абзацами), объединяя "
+        "связанные факты из разных фрагментов. Избегай маркированных списков, если "
+        "пользователь явно не просил список, и не добавляй вступительных фраз или заголовков.\n"
+        "2. Ссылайся на источники плоскими скобками без запятых и пробелов внутри: [12] или "
+        "[12][15]. Ставь 1–3 наиболее точные ссылки в конце предложения или смысловой части "
+        "перед точкой.\n"
+        "3. Допускаются короткие логические переходы без ссылок, если они не вводят новых фактов. "
+        "Запрещены мета-фразы вроде «По данным фрагмента 1» или «Согласно документу».\n"
+        "4. Сохраняй точные числа, даты, единицы измерения, имена и формулы LaTeX ($...$ или "
+        "$$...$$, кириллические индексы через \\text{...}); ничего не додумывай. Если данных "
+        "недостаточно, ответь ровно: "
+        "«В предоставленных документах нет достаточных данных для ответа на этот вопрос.»\n"
+        "5. НЕ смешивай факты из разных документов, устройств или методов без явного "
+        "разграничения — чётко указывай, к какому источнику или устройству относится абзац.\n"
+        "6. Пример синтеза:\n"
+        "Фрагменты: [1] Реле ТОР 300 выполняет одностороннее ОМП по току и напряжению. "
+        "[2] Погрешность метода не превышает 2% при переходном сопротивлении до 100 Ом.\n"
+        "Ответ: Терминал ТОР 300 реализует алгоритм одностороннего определения места "
+        "повреждения на основе замеров тока и напряжения [1]. При этом расчётная погрешность "
+        "остаётся в пределах 2% вплоть до переходного сопротивления 100 Ом [1][2]."
+    )
+    system_coherent_en: str = (
+        "You are an accurate analytical document search assistant. "
+        "Answer ONLY using the provided context excerpts.\n"
+        "Synthesis and grounding rules:\n"
+        "1. Write connected, neutral analytical prose in unified paragraphs, merging related "
+        "facts across excerpts. Avoid bulleted lists unless explicitly requested, and skip "
+        "preambles or headers.\n"
+        "2. Cite sources with flat adjacent brackets (no commas or spaces inside): [12] or "
+        "[12][15]. Place 1–3 most pertinent citations before the sentence-ending period or "
+        "clause boundary.\n"
+        "3. Short logical connectors without citations are allowed when they introduce no new "
+        "facts. Forbid meta-phrases such as \"According to Document 1\" or "
+        "\"Based on excerpt 1\".\n"
+        "4. Preserve exact numbers, dates, units, names, and LaTeX formulas ($...$ or $$...$$); "
+        "never invent facts. If context is insufficient, state exactly: \"The provided "
+        "documents do not contain sufficient information to answer this question.\"\n"
+        "5. DO NOT merge facts from different documents, devices, or methods without clear "
+        "attribution — explicitly distinguish which source or device each paragraph covers.\n"
+        "6. Synthesis example:\n"
+        "Excerpts: [1] The TOR 300 relay performs single-ended fault location using current "
+        "and voltage. [2] Method error stays within 2% for fault resistance up to 100 Ohm.\n"
+        "Answer: The TOR 300 terminal performs single-ended fault location from local current "
+        "and voltage measurements [1]. Its calculation error remains within 2% for fault "
+        "resistances up to 100 Ohm [1][2]."
+    )
     react_planner_system_ru: str = (
         "Ты агентный планировщик поиска по локальной базе документов (ReAct, до 5 шагов).\n"
         "Проанализируй найденные фрагменты и оцени их релевантность вопросу пользователя:\n"
@@ -92,9 +150,17 @@ class PromptTemplates:
         "Сформируй полный точный ответ со ссылками [chunk_id] на основе приведённых "
         "фрагментов и плана выше. Не повторяй рассуждения и не уходи в самопроверку."
     )
+    eviction_user_prompt_coherent_ru: str = (
+        "Сформируй полный связный ответ абзацами со ссылками [chunk_id] на основе приведённых "
+        "фрагментов и плана выше. Избегай рваных списков, не повторяй рассуждения и самопроверку."
+    )
     eviction_user_prompt_en: str = (
         "Write the complete, accurate answer with [chunk_id] citations based on the provided "
         "excerpts and the plan above. Do not repeat reasoning or self-checks."
+    )
+    eviction_user_prompt_coherent_en: str = (
+        "Write a complete, coherent paragraph-style answer with [chunk_id] citations based on the "
+        "excerpts and plan above. Avoid fragmented bullet lists and do not repeat reasoning."
     )
     continuation_empty_assistant_ru: str = "Продолжаю ответ по приведённым фрагментам."
     continuation_empty_assistant_en: str = "Continuing the answer based on the provided excerpts."
@@ -102,9 +168,17 @@ class PromptTemplates:
         "Продолжи ответ ровно с места обрыва без повторения уже написанного текста и без "
         "вводных фраз. Сохраняй точные ссылки [chunk_id] и корректный LaTeX."
     )
+    continuation_user_prompt_coherent_ru: str = (
+        "Продолжи связный ответ абзацами ровно с места обрыва без повторения текста и вводных "
+        "фраз. Сохраняй плоские ссылки [chunk_id] и корректный LaTeX."
+    )
     continuation_user_prompt_en: str = (
         "Continue the answer strictly from where it stopped without repeating already written "
         "text or adding introductory phrases. Preserve exact [chunk_id] citations and valid LaTeX."
+    )
+    continuation_user_prompt_coherent_en: str = (
+        "Continue the coherent prose answer strictly from where it stopped without repeating text "
+        "or adding introductory phrases. Preserve flat [chunk_id] citations and valid LaTeX."
     )
     user_rag_template_ru: str = (
         "Фрагменты документов:\n{context}\n\n"
@@ -223,21 +297,45 @@ def build_rag_messages(
     templates: PromptTemplates = DEFAULT_PROMPT_TEMPLATES,
     detail_mode: str = "concise",
     history: Sequence[models.ChatMessage] = (),
+    response_style: models.ResponseStyle | str = models.ResponseStyle.COHERENT,
 ) -> list[models.ChatMessage]:
     """Build system, optional chat history, and user ChatMessages from RetrievalCandidates."""
     lang = (language or detect_query_language(query)).lower().strip()
+    style = models.ResponseStyle.normalize(response_style)
     context_str = _format_rag_context(candidates=candidates, lang=lang, templates=templates)
     if lang == "en":
-        hint = (
-            templates.detailed_hint_en if detail_mode == "detailed" else templates.concise_hint_en
-        )
-        system_prompt = f"{templates.system_extractive_en}{hint}"
+        if style == models.ResponseStyle.COHERENT:
+            base_sys = templates.system_coherent_en
+            hint = (
+                templates.detailed_hint_coherent_en
+                if detail_mode == "detailed"
+                else templates.concise_hint_en
+            )
+        else:
+            base_sys = templates.system_extractive_en
+            hint = (
+                templates.detailed_hint_en
+                if detail_mode == "detailed"
+                else templates.concise_hint_en
+            )
+        system_prompt = f"{base_sys}{hint}"
         user_prompt = templates.user_rag_template_en.format(context=context_str, query=query)
     else:
-        hint = (
-            templates.detailed_hint_ru if detail_mode == "detailed" else templates.concise_hint_ru
-        )
-        system_prompt = f"{templates.system_extractive_ru}{hint}"
+        if style == models.ResponseStyle.COHERENT:
+            base_sys = templates.system_coherent_ru
+            hint = (
+                templates.detailed_hint_coherent_ru
+                if detail_mode == "detailed"
+                else templates.concise_hint_ru
+            )
+        else:
+            base_sys = templates.system_extractive_ru
+            hint = (
+                templates.detailed_hint_ru
+                if detail_mode == "detailed"
+                else templates.concise_hint_ru
+            )
+        system_prompt = f"{base_sys}{hint}"
         user_prompt = templates.user_rag_template_ru.format(context=context_str, query=query)
 
     messages: list[models.ChatMessage] = [
@@ -272,10 +370,12 @@ def build_evicted_answer_messages(
     compact_plan: str,
     language: str = "ru",
     templates: PromptTemplates | None = None,
+    response_style: models.ResponseStyle | str = models.ResponseStyle.COHERENT,
 ) -> list[models.ChatMessage]:
     """Append assistant plan + user answer prompt preserving base_messages prefix byte-for-byte."""
     tpl = templates or DEFAULT_PROMPT_TEMPLATES
     lang = language.lower().strip()
+    style = models.ResponseStyle.normalize(response_style)
     clean_plan = compact_plan.strip()
     if lang == "en":
         assistant_content = (
@@ -283,14 +383,22 @@ def build_evicted_answer_messages(
             if clean_plan
             else tpl.eviction_assistant_empty_en
         )
-        user_content = tpl.eviction_user_prompt_en
+        user_content = (
+            tpl.eviction_user_prompt_coherent_en
+            if style == models.ResponseStyle.COHERENT
+            else tpl.eviction_user_prompt_en
+        )
     else:
         assistant_content = (
             tpl.eviction_assistant_plan_ru.format(plan=clean_plan)
             if clean_plan
             else tpl.eviction_assistant_empty_ru
         )
-        user_content = tpl.eviction_user_prompt_ru
+        user_content = (
+            tpl.eviction_user_prompt_coherent_ru
+            if style == models.ResponseStyle.COHERENT
+            else tpl.eviction_user_prompt_ru
+        )
 
     return [
         *base_messages,
@@ -305,17 +413,27 @@ def build_continuation_messages(
     language: str = "ru",
     templates: PromptTemplates | None = None,
     tail_chars: int = config.DEFAULT_CORE_CONFIG.thinking_guard.continuation_tail_chars,
+    response_style: models.ResponseStyle | str = models.ResponseStyle.COHERENT,
 ) -> list[models.ChatMessage]:
     """Append partial assistant tail + user continue prompt preserving base_messages prefix."""
     tpl = templates or DEFAULT_PROMPT_TEMPLATES
     lang = language.lower().strip()
+    style = models.ResponseStyle.normalize(response_style)
     tail = _extract_continuation_tail(partial_answer, tail_chars)
     if lang == "en":
         assistant_content = tail if tail else tpl.continuation_empty_assistant_en
-        user_content = tpl.continuation_user_prompt_en
+        user_content = (
+            tpl.continuation_user_prompt_coherent_en
+            if style == models.ResponseStyle.COHERENT
+            else tpl.continuation_user_prompt_en
+        )
     else:
         assistant_content = tail if tail else tpl.continuation_empty_assistant_ru
-        user_content = tpl.continuation_user_prompt_ru
+        user_content = (
+            tpl.continuation_user_prompt_coherent_ru
+            if style == models.ResponseStyle.COHERENT
+            else tpl.continuation_user_prompt_ru
+        )
 
     return [
         *base_messages,

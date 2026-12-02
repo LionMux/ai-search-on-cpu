@@ -1126,6 +1126,29 @@ class SQLiteKnowledgeStore:
             ).fetchall()
             return [self._row_to_chat_message(r) for r in rows]
 
+    def get_app_setting(self, key: str) -> str | None:
+        """Return a stored application setting string value by key, or None if missing."""
+        with self._lock:
+            conn = self._require_conn()
+            row = conn.execute(
+                "SELECT value FROM app_settings WHERE key = ?",
+                (key,),
+            ).fetchone()
+            return str(row["value"]) if row is not None else None
+
+    def set_app_setting(self, key: str, value: str) -> None:
+        """Persist or update an application setting key-value pair."""
+        with self._lock:
+            conn = self._require_conn()
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO app_settings(key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (key, value),
+                )
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------

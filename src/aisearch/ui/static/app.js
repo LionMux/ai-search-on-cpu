@@ -23,6 +23,19 @@
     chatAutoScroll: true,
     isPointerDownInChat: false,
     activeStreamFlush: null,
+    settings: {
+      n_ctx: 4096,
+      max_tokens: null,
+      reasoning_budget: 512,
+      temperature: 0.05,
+      response_style: "coherent",
+    },
+    draftSettings: null,
+    hwRamMb: 0,
+    ramGb: 0,
+    lowRamWarning: false,
+    ramWarningText: "",
+    settingsSaving: false,
   };
 
   let programmaticScroll = false;
@@ -123,6 +136,18 @@
     btnHfCancel: document.getElementById("btn-hf-cancel"),
     btnDbPrune: document.getElementById("btn-db-prune"),
     pruneResultLabel: document.getElementById("prune-result-label"),
+    btnOpenSettings: document.getElementById("btn-open-settings"),
+    settingsModalBackdrop: document.getElementById("settings-modal-backdrop"),
+    btnCloseSettings: document.getElementById("btn-close-settings"),
+    settingNCtx: document.getElementById("setting-n-ctx"),
+    settingRamWarning: document.getElementById("setting-ram-warning"),
+    settingMaxTokens: document.getElementById("setting-max-tokens"),
+    settingReasoningBudget: document.getElementById("setting-reasoning-budget"),
+    settingTemperature: document.getElementById("setting-temperature"),
+    settingResponseStyle: document.getElementById("setting-response-style"),
+    settingsStatusMsg: document.getElementById("settings-status-msg"),
+    btnResetSettings: document.getElementById("btn-reset-settings"),
+    btnSaveSettings: document.getElementById("btn-save-settings"),
   };
 
   async function apiFetch(url, options = {}) {
@@ -685,6 +710,9 @@
     state.indexingActive = Boolean(data.indexing_active);
     if (data.indexing_limits) {
       state.indexingLimits = data.indexing_limits;
+    }
+    if (data.settings) {
+      hydrateRuntimeSettings(data.settings);
     }
     renderState();
   }
@@ -1446,16 +1474,23 @@
     try {
       const reactMode = Boolean(el.toggleReactMode && el.toggleReactMode.checked);
       const enableThinking = Boolean(el.toggleThinkingMode && el.toggleThinkingMode.checked);
+      const askBody = {
+        question,
+        chat_id: state.activeChatId,
+        react_mode: reactMode,
+        enable_thinking: enableThinking,
+        response_style: state.settings.response_style,
+        temperature: state.settings.temperature,
+        reasoning_budget: state.settings.reasoning_budget,
+      };
+      if (state.settings.max_tokens !== null && state.settings.max_tokens !== undefined) {
+        askBody.max_tokens = state.settings.max_tokens;
+      }
       await streamSSE(
         "/api/chat/ask",
         {
           method: "POST",
-          body: JSON.stringify({
-            question,
-            chat_id: state.activeChatId,
-            react_mode: reactMode,
-            enable_thinking: enableThinking,
-          }),
+          body: JSON.stringify(askBody),
           signal: state.chatAbort.signal,
         },
         (event, payload) => {
@@ -1778,6 +1813,157 @@
     } finally {
       state.downloadAbort = null;
     }
+  }
+
+  function hydrateRuntimeSettings(raw) {
+    if (!raw || typeof raw !== "object") return;
+    state.settings = {
+      n_ctx: Number(raw.n_ctx || 4096),
+      max_tokens: raw.max_tokens === null || raw.max_tokens === undefined ? null : Number(raw.max_tokens),
+      reasoning_budget: Number(raw.reasoning_budget != null ? raw.reasoning_budget : 512),
+      temperature: Number(raw.temperature != null ? raw.temperature : 0.05),
+      response_style: raw.response_style || "coherent",
+    };
+    if (raw.limits && raw.limits.ram_gb != null) {
+      state.ramGb = Number(raw.limits.ram_gb);
+    }
+  }
+
+  function setSettingsStatus(text, kind = "") {
+    if (!el.settingsStatusMsg) return;
+    el.settingsStatusMsg.textContent = text || "";
+    el.settingsStatusMsg.className = "settings-status-msg";
+    if (kind === "success") el.settingsStatusMsg.classList.add("is-success");
+    else if (kind === "error") el.settingsStatusMsg.classList.add("is-error");
+  }
+
+  function setPillGroupValue(groupEl, targetVal, numeric = false) {
+    if (!groupEl) return;
+    groupEl.querySelectorAll(".settings-pill").forEach((btn) => {
+      const rawVal = btn.dataset.value || "";
+      let matched = false;
+      if (targetVal === null || targetVal === undefined || targetVal === "") {
+        matched = rawVal === "";
+      } else if (numeric && rawVal !== "") {
+        matched = Math.abs(Number(rawVal) - Number(targetVal)) < 1e-6;
+      } else {
+        matched = rawVal === String(targetVal);
+      }
+      btn.classList.toggle("active", matched);
+    });
+  }
+
+  function updateRamWarningVisibility(nCtx) {
+    if (!el.settingRamWarning) return;
+    const isLowRam = state.lowRamWarning || (state.ramGb > 0 && state.ramGb <= 18);
+    const show = Number(nCtx) >= 6144 && isLowRam;
+    if (state.ramWarningText) {
+      el.settingRamWarning.textContent = state.ramWarningText;
+    }
+    el.settingRamWarning.classList.toggle("hidden", !show);
+  }
+
+  function populateSettingsModal(settingsObj) {
+    state.draftSettings = Object.assign({}, settingsObj);
+    setPillGroupValue(el.settingNCtx, state.draftSettings.n_ctx, true);
+    setPillGroupValue(el.settingMaxTokens, state.draftSettings.max_tokens, true);
+    setPillGroupValue(el.settingReasoningBudget, state.draftSettings.reasoning_budget, true);
+    setPillGroupValue(el.settingTemperature, state.draftSettings.temperature, true);
+    setPillGroupValue(el.settingResponseStyle, state.draftSettings.response_style, false);
+    updateRamWarningVisibility(state.draftSettings.n_ctx);
+  }
+
+  function setSettingsControlsDisabled(disabled) {
+    state.settingsSaving = Boolean(disabled);
+    if (el.btnSaveSettings) el.btnSaveSettings.disabled = Boolean(disabled);
+    if (el.btnResetSettings) el.btnResetSettings.disabled = Boolean(disabled);
+    if (el.btnCloseSettings) el.btnCloseSettings.disabled = Boolean(disabled);
+    document.querySelectorAll("#settings-modal-backdrop .settings-pill").forEach((btn) => {
+      btn.disabled = Boolean(disabled);
+    });
+  }
+
+  async function openSettingsModal() {
+    if (!el.settingsModalBackdrop) return;
+    setSettingsStatus("");
+    populateSettingsModal(state.settings);
+    el.settingsModalBackdrop.classList.remove("hidden");
+    try {
+      const resp = await apiFetch("/api/settings");
+      const data = await resp.json();
+      if (data.hw_ram_mb != null) state.hwRamMb = Number(data.hw_ram_mb);
+      if (data.low_ram_warning != null) state.lowRamWarning = Boolean(data.low_ram_warning);
+      if (data.ram_warning_text) state.ramWarningText = data.ram_warning_text;
+      if (data.settings) {
+        hydrateRuntimeSettings(data.settings);
+      }
+      populateSettingsModal(state.settings);
+    } catch (err) {
+      setSettingsStatus(`Не удалось обновить параметры: ${err.message}`, "error");
+    }
+  }
+
+  function closeSettingsModal() {
+    if (state.settingsSaving || !el.settingsModalBackdrop) return;
+    el.settingsModalBackdrop.classList.add("hidden");
+  }
+
+  async function saveSettings() {
+    if (state.settingsSaving) return;
+    const draft = state.draftSettings || state.settings;
+    const nCtxChanged = Number(draft.n_ctx) !== Number(state.settings.n_ctx);
+    setSettingsControlsDisabled(true);
+    setSettingsStatus(nCtxChanged ? "Перезапуск LLM-сервера..." : "Сохранение настроек...");
+    try {
+      const resp = await apiFetch("/api/settings", {
+        method: "POST",
+        body: JSON.stringify({
+          n_ctx: Number(draft.n_ctx),
+          max_tokens: draft.max_tokens === null ? null : Number(draft.max_tokens),
+          max_tokens_auto: draft.max_tokens === null,
+          reasoning_budget: Number(draft.reasoning_budget),
+          temperature: Number(draft.temperature),
+          response_style: draft.response_style,
+        }),
+      });
+      const data = await resp.json();
+      if (data.settings) {
+        hydrateRuntimeSettings(data.settings);
+        populateSettingsModal(state.settings);
+      }
+      const msg =
+        data.message ||
+        (data.restarted_llm
+          ? "Настройки сохранены. LLM-сервер перезапущен."
+          : "Настройки сохранены.");
+      setSettingsStatus(msg, "success");
+    } catch (err) {
+      setSettingsStatus(err.message || "Ошибка сохранения настроек.", "error");
+    } finally {
+      setSettingsControlsDisabled(false);
+    }
+  }
+
+  function resetSettingsDraft() {
+    if (state.settingsSaving) return;
+    populateSettingsModal({
+      n_ctx: 4096,
+      max_tokens: null,
+      reasoning_budget: 512,
+      temperature: 0.05,
+      response_style: "coherent",
+    });
+    setSettingsStatus("Сброшено к значениям по умолчанию. Нажмите «Сохранить».");
+  }
+
+  function bindPillGroup(groupEl, onSelect) {
+    if (!groupEl) return;
+    groupEl.addEventListener("click", (e) => {
+      const btn = e.target.closest(".settings-pill");
+      if (!btn || btn.disabled) return;
+      const val = btn.dataset.value ?? "";
+      onSelect(val);
+    });
   }
 
   // Event Listeners
@@ -2175,6 +2361,60 @@
 
   el.btnOpenDb.addEventListener("click", openDbInspector);
   el.btnOpenModels.addEventListener("click", openModelsManager);
+  if (el.btnOpenSettings) {
+    el.btnOpenSettings.addEventListener("click", openSettingsModal);
+  }
+  if (el.btnCloseSettings) {
+    el.btnCloseSettings.addEventListener("click", closeSettingsModal);
+  }
+  if (el.settingsModalBackdrop) {
+    el.settingsModalBackdrop.addEventListener("click", (e) => {
+      if (e.target === el.settingsModalBackdrop) {
+        closeSettingsModal();
+      }
+    });
+  }
+  document.addEventListener("keydown", (e) => {
+    if (
+      e.key === "Escape" &&
+      el.settingsModalBackdrop &&
+      !el.settingsModalBackdrop.classList.contains("hidden")
+    ) {
+      closeSettingsModal();
+    }
+  });
+  if (el.btnSaveSettings) {
+    el.btnSaveSettings.addEventListener("click", saveSettings);
+  }
+  if (el.btnResetSettings) {
+    el.btnResetSettings.addEventListener("click", resetSettingsDraft);
+  }
+  bindPillGroup(el.settingNCtx, (val) => {
+    if (!state.draftSettings) state.draftSettings = Object.assign({}, state.settings);
+    state.draftSettings.n_ctx = Number(val);
+    setPillGroupValue(el.settingNCtx, state.draftSettings.n_ctx, true);
+    updateRamWarningVisibility(state.draftSettings.n_ctx);
+  });
+  bindPillGroup(el.settingMaxTokens, (val) => {
+    if (!state.draftSettings) state.draftSettings = Object.assign({}, state.settings);
+    state.draftSettings.max_tokens = val === "" ? null : Number(val);
+    setPillGroupValue(el.settingMaxTokens, state.draftSettings.max_tokens, true);
+  });
+  bindPillGroup(el.settingReasoningBudget, (val) => {
+    if (!state.draftSettings) state.draftSettings = Object.assign({}, state.settings);
+    state.draftSettings.reasoning_budget = Number(val);
+    setPillGroupValue(el.settingReasoningBudget, state.draftSettings.reasoning_budget, true);
+  });
+  bindPillGroup(el.settingTemperature, (val) => {
+    if (!state.draftSettings) state.draftSettings = Object.assign({}, state.settings);
+    state.draftSettings.temperature = Number(val);
+    setPillGroupValue(el.settingTemperature, state.draftSettings.temperature, true);
+  });
+  bindPillGroup(el.settingResponseStyle, (val) => {
+    if (!state.draftSettings) state.draftSettings = Object.assign({}, state.settings);
+    state.draftSettings.response_style = val || "coherent";
+    setPillGroupValue(el.settingResponseStyle, state.draftSettings.response_style, false);
+  });
 
   document.querySelectorAll("[data-close-drawer]").forEach((btn) => {
     btn.addEventListener("click", () => {

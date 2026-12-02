@@ -97,6 +97,27 @@ class AbstentionDecision(StrEnum):
     ABSTAIN = "ABSTAIN"
 
 
+class ResponseStyle(StrEnum):
+    """Synthesis style for RAG answers."""
+
+    COHERENT = "coherent"
+    EXTRACTIVE = "extractive"
+
+    @classmethod
+    def normalize(cls, value: str | ResponseStyle | None) -> ResponseStyle:
+        """Normalize user/config string or legacy alias ('strict') to ResponseStyle."""
+        if isinstance(value, cls):
+            return value
+        if value is None:
+            return cls.COHERENT
+        cleaned = value.strip().lower()
+        if cleaned == "coherent":
+            return cls.COHERENT
+        if cleaned in ("extractive", "strict"):
+            return cls.EXTRACTIVE
+        raise ValueError(f"Unknown response style: {value!r}")
+
+
 @dataclass(frozen=True)
 class Workspace:
     """Isolated knowledge workspace backed by its own SQLite store."""
@@ -289,6 +310,17 @@ class LLMRuntimeConfig:
 
 
 @dataclass(frozen=True)
+class RuntimeSettings:
+    """User-configurable runtime and generation settings persisted per installation."""
+
+    n_ctx: int = 4096
+    max_tokens: int | None = None
+    reasoning_budget: int = 512
+    temperature: float = 0.05
+    response_style: ResponseStyle = ResponseStyle.COHERENT
+
+
+@dataclass(frozen=True)
 class GenerationConfig:
     """Sampling and thinking-control parameters for a single generation call."""
 
@@ -298,6 +330,8 @@ class GenerationConfig:
     stop_sequences: tuple[str, ...] = ()
     suppress_thinking: bool = True
     reasoning_budget: int | None = None
+    max_tokens_override: int | None = None
+    response_style: ResponseStyle = ResponseStyle.COHERENT
 
 
 @dataclass(frozen=True)
@@ -538,6 +572,7 @@ class RetrievalDebugInfo:
     target_max_tokens: int = 0
     score_cutoff: float = 0.0
     detail_mode: str = "concise"
+    response_style: str = "coherent"
 
 
 @dataclass(frozen=True)

@@ -576,3 +576,60 @@ def test_verifier_respects_parenthesized_abbreviations() -> None:
     result = verifier.verify(answer, [candidate])
     assert result.verdict == models.VerificationVerdict.VERIFIED
     assert result.verified_count == 1
+
+
+def test_verifier_stems_russian_and_english_entities_and_masks_latex() -> None:
+    """Snowball stemming matches inflected entities and LaTeX math vars are ignored."""
+    verifier = citation_verifier.CitationVerifier()
+    candidates = [
+        _candidate(
+            10,
+            "Компания Северсталь применяет алгоритм Optimization для расчёта режима сети.",
+        )
+    ]
+    answer = (
+        "На предприятии Северстали используется метод Optimizing с параметрами $X_i$ и $T_0$, "
+        "а также формулой $$E = mc^2$$ для расчёта режима сети [10]."
+    )
+    result = verifier.verify(answer, candidates)
+    assert result.verdict == models.VerificationVerdict.VERIFIED
+    assert result.verified_count == 1
+
+
+def test_verifier_paragraph_citation_fallback_allows_supported_and_rejects_hallucinated() -> None:
+    """Uncited sentence in a cited paragraph passes iff facts and stems match cited chunks."""
+    verifier = citation_verifier.CitationVerifier()
+    candidates = [
+        _candidate(
+            12,
+            "Терминал ТОР 300 выполняет одностороннее определение места повреждения. "
+            "Погрешность алгоритма составляет 2% при сопротивлении 100 Ом.",
+        )
+    ]
+
+    coherent_ok = (
+        "Терминал ТОР 300 реализует одностороннее определение места повреждения. "
+        "При сопротивлении 100 Ом погрешность алгоритма не превышает 2% [12]."
+    )
+    res_ok = verifier.verify(coherent_ok, candidates)
+    assert res_ok.verdict == models.VerificationVerdict.VERIFIED
+    assert res_ok.verified_count == 2
+    assert res_ok.total_checked_count == 2
+
+    coherent_hallucinated = (
+        "Терминал ТОР 300 работает на частоте 999 Гц. "
+        "При сопротивлении 100 Ом погрешность алгоритма не превышает 2% [12]."
+    )
+    res_bad = verifier.verify(coherent_hallucinated, candidates)
+    assert res_bad.verdict == models.VerificationVerdict.PARTIAL_MISMATCH
+    assert res_bad.sentences[0].is_supported is False
+    assert "999" in res_bad.sentences[0].unmatched_facts
+    assert res_bad.sentences[1].is_supported is True
+
+    cross_paragraph = (
+        "Терминал ТОР 300 выполняет одностороннее определение места повреждения.\n\n"
+        "Погрешность алгоритма не превышает 2% при сопротивлении 100 Ом [12]."
+    )
+    res_cross = verifier.verify(cross_paragraph, candidates)
+    assert res_cross.verdict == models.VerificationVerdict.PARTIAL_MISMATCH
+    assert res_cross.sentences[0].is_supported is False

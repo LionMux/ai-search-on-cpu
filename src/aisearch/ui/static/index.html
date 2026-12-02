@@ -26,6 +26,19 @@
         <button type="button" class="btn btn-secondary" id="btn-open-models">
           Модели и ОЗУ
         </button>
+        <button
+          type="button"
+          class="btn btn-secondary btn-icon-settings"
+          id="btn-open-settings"
+          title="Настройки генерации и контекста"
+          aria-label="Настройки"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span>Настройки</span>
+        </button>
       </div>
     </header>
 
@@ -349,6 +362,85 @@
           </button>
           <span class="muted-text" id="prune-result-label"></span>
         </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Runtime & Generation Settings -->
+  <div class="drawer-backdrop settings-backdrop hidden" id="settings-modal-backdrop">
+    <div class="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+      <div class="drawer-header">
+        <h2 id="settings-modal-title">Настройки генерации</h2>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-close-settings" aria-label="Закрыть">✕</button>
+      </div>
+      <div class="settings-body">
+        <div class="settings-group">
+          <div class="settings-label">Размер контекста (n_ctx)</div>
+          <div class="settings-pills" id="setting-n-ctx" role="radiogroup" aria-label="Размер контекста">
+            <button type="button" class="settings-pill active" data-value="4096">4096</button>
+            <button type="button" class="settings-pill" data-value="6144">6144</button>
+            <button type="button" class="settings-pill" data-value="8192">8192</button>
+          </div>
+          <div class="settings-hint">
+            Вместимость промпта, найденных фрагментов и истории диалога. При смене перезапускается llama-server.
+          </div>
+          <div class="settings-warning hidden" id="setting-ram-warning">
+            Внимание: на ПК с 16 ГБ ОЗУ контекст 6144–8192 токенов увеличивает нагрузку на память под KV-кэш и перезапускает LLM-сервер.
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <div class="settings-label">Максимум токенов ответа (max_tokens)</div>
+          <div class="settings-pills" id="setting-max-tokens" role="radiogroup" aria-label="Максимум токенов">
+            <button type="button" class="settings-pill active" data-value="">Auto</button>
+            <button type="button" class="settings-pill" data-value="1024">1024</button>
+            <button type="button" class="settings-pill" data-value="1800">1800</button>
+            <button type="button" class="settings-pill" data-value="2500">2500</button>
+            <button type="button" class="settings-pill" data-value="3072">3072</button>
+          </div>
+          <div class="settings-hint">
+            Auto подбирает бюджет автоматически по объёму найденного контекста.
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <div class="settings-label">Бюджет рассуждений (reasoning_budget)</div>
+          <div class="settings-pills" id="setting-reasoning-budget" role="radiogroup" aria-label="Бюджет рассуждений">
+            <button type="button" class="settings-pill" data-value="256">256</button>
+            <button type="button" class="settings-pill active" data-value="512">512</button>
+            <button type="button" class="settings-pill" data-value="1024">1024</button>
+          </div>
+          <div class="settings-hint">
+            Лимит токенов на внутренние рассуждения при включённой опции «Размышления».
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <div class="settings-label">Температура (temperature)</div>
+          <div class="settings-pills" id="setting-temperature" role="radiogroup" aria-label="Температура">
+            <button type="button" class="settings-pill active" data-value="0.05">0.05 · строгий</button>
+            <button type="button" class="settings-pill" data-value="0.15">0.15 · сбаланс.</button>
+            <button type="button" class="settings-pill" data-value="0.25">0.25 · свободный</button>
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <div class="settings-label">Стиль ответа (response_style)</div>
+          <div class="settings-pills settings-pills-two" id="setting-response-style" role="radiogroup" aria-label="Стиль ответа">
+            <button type="button" class="settings-pill active" data-value="coherent">Связный синтез</button>
+            <button type="button" class="settings-pill" data-value="extractive">Строгий пофрагментный</button>
+          </div>
+          <div class="settings-hint">
+            Связный синтез объединяет факты в цельные абзацы; строгий выводит дословные утверждения с цитатами.
+          </div>
+        </div>
+      </div>
+      <div class="settings-footer">
+        <span class="settings-status-msg" id="settings-status-msg" aria-live="polite"></span>
+        <div class="settings-footer-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-reset-settings">Сбросить</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-save-settings">Сохранить</button>
+        </div>
       </div>
     </div>
   </div>

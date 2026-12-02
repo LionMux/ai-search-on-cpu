@@ -373,3 +373,61 @@ def test_stream_generate_payload_thinking_toggle_and_per_request_budget() -> Non
 
     assert captured[2]["chat_template_kwargs"] == {"enable_thinking": True, "thinking": True}
     assert "reasoning_budget_tokens" not in captured[2]
+
+
+def test_active_runtime_config_and_explicit_n_ctx_on_16gb_host(tmp_path: Path) -> None:
+    core_cfg = core_config.CoreConfig(paths=core_config.CorePathsConfig.from_root(tmp_path))
+    adapters_cfg = adapters_config.AdaptersConfig.from_core(core_cfg)
+
+    class _Probe16GB:
+        def probe(self, target_dir: Path | None = None) -> models.HardwareInfo:
+            _ = target_dir
+            return models.HardwareInfo(
+                16384, 12000, 10000, 6, 12, True, True, False, True, True, 50000
+            )
+
+        def check_compatibility(
+            self,
+            required_ram_mb: int,
+            required_disk_mb: int,
+            requires_avx2: bool,
+            target_dir: Path | None = None,
+        ) -> models.CompatibilityReport:
+            _ = (required_disk_mb, requires_avx2, target_dir)
+            return models.CompatibilityReport(True, True, True, True, required_ram_mb, 10000, 0.0)
+
+    class _NoopDL:
+        def parse_hf_url(self, url_or_repo: str) -> tuple[str, str | None]:
+            return "owner/repo", None
+
+        def list_gguf_files(
+            self, repo_id: str, hf_token: str | None = None
+        ) -> list[models.HFRepoFile]:
+            return []
+
+        def download_model(self, *args: Any, **kwargs: Any) -> Path:
+            return tmp_path / "m.gguf"
+
+    probe = _Probe16GB()
+    svc = model_manager.ModelManagerService(
+        adapters_cfg=adapters_cfg,
+        hardware_probe=probe,
+        downloader=_NoopDL(),
+        lifecycle_mgr=lifecycle.DefaultModelLifecycleManager(probe),
+    )
+    profile = svc.get_llm_profile("gemma-4-e4b-q4_k_m")
+    # Default (n_ctx=None) clamps on 16GB host; explicit n_ctx=8192 is preserved
+    rt_default = svc.build_llm_runtime_config(profile)
+    assert rt_default.n_ctx == adapters_cfg.llama_server.default_n_ctx
+    rt_explicit = svc.build_llm_runtime_config(profile, n_ctx=8192, reasoning_budget=256)
+    assert rt_explicit.n_ctx == 8192
+    assert rt_explicit.reasoning_budget == 256
+
+    provider = llama_server.LlamaServerLLMProvider(external_base_url="http://127.0.0.1:9993")
+    assert provider.active_runtime_config() is None
+    provider.start(profile, rt_explicit)
+    active = provider.active_runtime_config()
+    assert active is not None
+    assert active.n_ctx == 8192
+    provider.stop()
+    assert provider.active_runtime_config() is None

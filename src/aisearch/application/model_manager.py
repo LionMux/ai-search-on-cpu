@@ -475,6 +475,7 @@ class ModelManagerService:
         self,
         profile: models.ModelProfile,
         n_ctx: int | None = None,
+        reasoning_budget: int | None = None,
     ) -> models.LLMRuntimeConfig:
         """Build LLMRuntimeConfig using physical P-core count and KV-cache defaults."""
         hw = self._probe.probe()
@@ -484,8 +485,14 @@ class ModelManagerService:
             explicit_path=llama_cfg.explicit_binary_path,
         )
         default_ctx = profile.context_length or llama_cfg.default_n_ctx
-        if hw.total_ram_mb < self._adapters_cfg.hardware.os_reserve_mb + 16000:
+        if n_ctx is None and hw.total_ram_mb < self._adapters_cfg.hardware.os_reserve_mb + 16000:
             default_ctx = min(default_ctx, llama_cfg.default_n_ctx)
+        effective_n_ctx = n_ctx if n_ctx is not None else default_ctx
+        effective_budget = (
+            reasoning_budget
+            if reasoning_budget is not None
+            else llama_cfg.default_reasoning_budget
+        )
         mmproj_path = (
             profile.mmproj_local_path
             if profile.mmproj_local_path is not None and profile.mmproj_local_path.is_file()
@@ -495,7 +502,7 @@ class ModelManagerService:
             executable_path=resolved_bin,
             host=llama_cfg.host,
             port=0,
-            n_ctx=n_ctx or default_ctx,
+            n_ctx=effective_n_ctx,
             threads=max(1, hw.physical_cores),
             cache_type_k=llama_cfg.cache_type_k,
             cache_type_v=llama_cfg.cache_type_v,
@@ -504,7 +511,7 @@ class ModelManagerService:
             chat_template_kwargs=llama_cfg.suppress_thinking_kwargs,
             startup_timeout_s=llama_cfg.startup_timeout_s,
             is_embedding_server=False,
-            reasoning_budget=llama_cfg.default_reasoning_budget,
+            reasoning_budget=effective_budget,
             reasoning_budget_message=llama_cfg.default_reasoning_budget_message,
             mmproj_path=mmproj_path,
             image_max_tokens=llama_cfg.default_image_max_tokens,

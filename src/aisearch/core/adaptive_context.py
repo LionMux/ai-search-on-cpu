@@ -52,6 +52,8 @@ class AdaptiveContextConfig:
     tokens_per_chunk: int = 130
     detailed_multiplier: float = 1.35
     max_answer_tokens: int = 1800
+    coherent_multiplier: float = 1.25
+    coherent_max_answer_tokens: int = 2400
     thinking_bonus_tokens: int = 1024
 
 
@@ -134,6 +136,7 @@ def select_adaptive_context(
     answer_floor_threshold: float,
     token_budget: int,
     cfg: AdaptiveContextConfig = DEFAULT_ADAPTIVE_CONFIG,
+    response_style: models.ResponseStyle | str = models.ResponseStyle.COHERENT,
 ) -> AdaptiveSelectionResult:
     """Select context chunks via score-drop, knee detection, and MMR; compute max_tokens."""
     if not candidates:
@@ -228,7 +231,13 @@ def select_adaptive_context(
     raw_budget = cfg.base_answer_tokens + len(selected) * cfg.tokens_per_chunk
     if detailed:
         raw_budget = int(raw_budget * cfg.detailed_multiplier)
-    target_max_tokens = max(cfg.base_answer_tokens, min(cfg.max_answer_tokens, raw_budget))
+    style = models.ResponseStyle.normalize(response_style)
+    if style == models.ResponseStyle.COHERENT:
+        raw_budget = int(raw_budget * cfg.coherent_multiplier)
+        cap = min(cfg.coherent_max_answer_tokens, max(256, token_budget // 2))
+        target_max_tokens = max(cfg.base_answer_tokens, min(cap, raw_budget))
+    else:
+        target_max_tokens = max(cfg.base_answer_tokens, min(cfg.max_answer_tokens, raw_budget))
 
     return AdaptiveSelectionResult(
         selected=selected,

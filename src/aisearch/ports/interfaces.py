@@ -44,6 +44,15 @@ class LLMProvider(Protocol):
 
 
 @runtime_checkable
+class RuntimeConfigAwareLLMProvider(Protocol):
+    """Optional extension for LLM providers that expose their active runtime configuration."""
+
+    def active_runtime_config(self) -> models.LLMRuntimeConfig | None:
+        """Return the LLMRuntimeConfig active on the running LLM instance, if any."""
+        ...
+
+
+@runtime_checkable
 class EmbeddingProvider(Protocol):
     """Port for local text embedding models with explicit prefix and abstention calibration."""
 
@@ -251,6 +260,19 @@ class KnowledgeStore(Protocol):
 
     def get_coverage_summary(self, workspace_id: str) -> models.DatabaseCoverageSummary:
         """Compute current indexing coverage and source counts for UI/CLI inspection."""
+        ...
+
+
+@runtime_checkable
+class SettingsStore(Protocol):
+    """Optional key-value persistence extension for application runtime settings."""
+
+    def get_app_setting(self, key: str) -> str | None:
+        """Return a stored string value by key, or None if not set."""
+        ...
+
+    def set_app_setting(self, key: str, value: str) -> None:
+        """Insert or update a persisted application setting by key."""
         ...
 
 

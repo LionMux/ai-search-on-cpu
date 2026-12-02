@@ -239,3 +239,60 @@ def test_run_isolated_ocr_spawn_success_and_cancellation() -> None:
     cancelled.cancel()
     with pytest.raises(models.OperationCancelledError):
         mgr.run_isolated_ocr(_spawn_echo_worker, "page2", cancel=cancelled)
+
+
+class _RuntimeAwareFakeLLMProvider(_FakeLLMProvider):
+    def __init__(self) -> None:
+        super().__init__()
+        self.runtime_cfg: models.LLMRuntimeConfig | None = None
+        self.started_cfgs: list[models.LLMRuntimeConfig] = []
+
+    def start(self, model: models.ModelProfile, runtime_cfg: models.LLMRuntimeConfig) -> None:
+        super().start(model, runtime_cfg)
+        self.runtime_cfg = runtime_cfg
+        self.started_cfgs.append(runtime_cfg)
+
+    def stop(self) -> None:
+        super().stop()
+        self.runtime_cfg = None
+
+    def active_runtime_config(self) -> models.LLMRuntimeConfig | None:
+        return self.runtime_cfg
+
+
+def test_ensure_llm_ready_restarts_only_when_n_ctx_changes() -> None:
+    probe = _FakeHardwareProbe(total_ram_mb=32768, available_ram_mb=24000)
+    llm = _RuntimeAwareFakeLLMProvider()
+    mgr = lifecycle.DefaultModelLifecycleManager(probe, llm)
+    profile = _llm_profile("gemma-4-e4b", 5400)
+
+    rt_4k = models.LLMRuntimeConfig(n_ctx=4096)
+    rt_8k = models.LLMRuntimeConfig(n_ctx=8192)
+
+    mgr.ensure_llm_ready(profile, rt_4k)
+    assert llm.stop_calls == 0
+    assert [c.n_ctx for c in llm.started_cfgs] == [4096]
+
+    # Same n_ctx -> no restart
+    mgr.ensure_llm_ready(profile, models.LLMRuntimeConfig(n_ctx=4096))
+    assert llm.stop_calls == 0
+    assert len(llm.started_cfgs) == 1
+
+    # Different n_ctx -> stops and restarts with updated runtime_cfg
+    mgr.ensure_llm_ready(profile, rt_8k)
+    assert llm.stop_calls == 1
+    assert [c.n_ctx for c in llm.started_cfgs] == [4096, 8192]
+
+    # restart_llm_if_n_ctx_changed returns False when unchanged, True when changed
+    assert mgr.restart_llm_if_n_ctx_changed(profile, models.LLMRuntimeConfig(n_ctx=8192)) is False
+    assert mgr.restart_llm_if_n_ctx_changed(profile, models.LLMRuntimeConfig(n_ctx=6144)) is True
+    assert llm.stop_calls == 2
+    assert llm.started_cfgs[-1].n_ctx == 6144
+
+    # Non-aware _FakeLLMProvider keeps working without restarts on same model
+    legacy_llm = _FakeLLMProvider()
+    legacy_mgr = lifecycle.DefaultModelLifecycleManager(probe, legacy_llm)
+    legacy_mgr.ensure_llm_ready(profile, rt_4k)
+    legacy_mgr.ensure_llm_ready(profile, rt_8k)
+    assert legacy_llm.stop_calls == 0
+    assert legacy_mgr.restart_llm_if_n_ctx_changed(profile, rt_8k) is False

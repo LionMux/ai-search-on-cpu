@@ -151,6 +151,12 @@ class StorageSQLConfig:
         CREATE INDEX IF NOT EXISTS idx_chat_messages_chat
         ON chat_messages(chat_id, message_id ASC)
         """,
+        """
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+        """,
     )
     fts_ddl_template: str = (
         "CREATE VIRTUAL TABLE IF NOT EXISTS {fts_table} "

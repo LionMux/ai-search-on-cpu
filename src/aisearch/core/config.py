@@ -30,6 +30,14 @@ SUPPORTED_DOCUMENT_EXTENSIONS = frozenset({
 IGNORED_FILENAME_PREFIXES = ("~$", ".~")
 IGNORED_EXTENSIONS = frozenset({".tmp", ".part", ".lock"})
 
+ALLOWED_N_CTX: tuple[int, ...] = (4096, 6144, 8192)
+MIN_TEMPERATURE: float = 0.0
+MAX_TEMPERATURE: float = 1.0
+MIN_MAX_TOKENS: int = 128
+MAX_MAX_TOKENS: int = 4096
+MIN_REASONING_BUDGET: int = 0
+MAX_REASONING_BUDGET: int = 2048
+
 
 @dataclass(frozen=True)
 class CorePathsConfig:
@@ -166,6 +174,27 @@ class CitationVerifierConfig:
         "фрагментами активных документов."
     )
     unverified_inline_warning_ru: str = "[Не подтверждено источником]"
+    stemmer_ru_lang: str = "russian"
+    stemmer_en_lang: str = "english"
+    stem_min_length: int = 4
+    inherit_paragraph_citations: bool = True
+    min_paraphrase_stem_overlap: float = 0.35
+    mask_latex_math: bool = True
+    ignore_stem_stopwords: frozenset[str] = frozenset({
+        "в", "во", "на", "по", "из", "за", "к", "ко", "от", "до", "при", "для", "без",
+        "про", "под", "над", "между", "через", "после", "перед", "и", "а", "но", "или",
+        "да", "не", "ни", "же", "ли", "бы", "то", "что", "чтобы", "как", "когда", "где",
+        "если", "хотя", "также", "однако", "поэтому", "затем", "далее", "причем", "причём",
+        "кроме", "того", "этого", "этот", "эта", "это", "эти", "тем", "его", "ее", "её",
+        "их", "он", "она", "оно", "они", "все", "всё", "быть", "является", "может", "будет",
+        "так", "уже", "еще", "ещё", "только", "лишь", "очень", "более", "менее", "таким",
+        "образом", "например", "значит", "следовательно", "согласно", "вместе", "выше", "ниже",
+        "the", "a", "an", "in", "on", "at", "by", "for", "from", "with", "without", "to",
+        "of", "and", "or", "but", "not", "is", "are", "was", "were", "be", "been", "being",
+        "as", "that", "this", "these", "those", "it", "its", "they", "their", "if", "when",
+        "while", "also", "however", "thus", "therefore", "then", "moreover", "furthermore",
+        "can", "may", "will", "would", "could", "should", "such", "into", "about", "than",
+    })
 
 
 @dataclass(frozen=True)

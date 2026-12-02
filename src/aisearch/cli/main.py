@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import multiprocessing
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from loguru import logger
 
@@ -231,12 +233,38 @@ def _handle_ask(
     out_format: str,
 ) -> int:
     ws = _resolve_workspace(facade, args.workspace)
-    gen_cfg = (
-        models.GenerationConfig(temperature=args.temperature, max_tokens=args.max_tokens)
-        if (args.temperature is not None or args.max_tokens is not None)
-        else None
+    get_settings_fn = getattr(facade, "get_runtime_settings", None)
+    saved = get_settings_fn() if callable(get_settings_fn) else models.RuntimeSettings()
+    eff_temp = args.temperature if args.temperature is not None else saved.temperature
+    eff_max_override = args.max_tokens if args.max_tokens is not None else saved.max_tokens
+    eff_budget = (
+        args.reasoning_budget if args.reasoning_budget is not None else saved.reasoning_budget
     )
-    response = facade.ask(ws.workspace_id, args.question, gen_cfg=gen_cfg)
+    eff_style = (
+        models.ResponseStyle.normalize(args.style)
+        if args.style is not None
+        else saved.response_style
+    )
+    gen_cfg = models.GenerationConfig(
+        temperature=eff_temp,
+        max_tokens=eff_max_override or 1024,
+        max_tokens_override=eff_max_override,
+        suppress_thinking=not args.reasoning,
+        reasoning_budget=eff_budget,
+        response_style=eff_style,
+    )
+    ask_kwargs: dict[str, Any] = {
+        "gen_cfg": gen_cfg,
+        "react_mode": args.react,
+        "enable_thinking": args.reasoning,
+    }
+    if "n_ctx" in inspect.signature(facade.ask).parameters:
+        ask_kwargs["n_ctx"] = args.n_ctx
+    response = facade.ask(
+        ws.workspace_id,
+        args.question,
+        **ask_kwargs,
+    )
     print(formatters.format_rag_response(response, out_format))
     if args.fail_on_abstain and response.decision == models.AbstentionDecision.ABSTAIN:
         return cli_config.DEFAULT_CLI_CONFIG.exit_abstained
@@ -306,6 +334,35 @@ def _handle_diagnose(
         print(formatters.format_trace(trace, out_format))
         return cli_config.DEFAULT_CLI_CONFIG.exit_ok
     raise ValueError(f"Неизвестное действие diagnose: {args.diagnose_action}")
+
+
+def _handle_settings(
+    args: argparse.Namespace,
+    facade: app_facade.ApplicationFacade,
+    out_format: str,
+) -> int:
+    if args.settings_action == "show":
+        settings = facade.get_runtime_settings()
+        print(formatters.format_runtime_settings(settings, out_format))
+        return cli_config.DEFAULT_CLI_CONFIG.exit_ok
+    if args.settings_action == "set":
+        kwargs: dict[str, Any] = {}
+        if args.n_ctx is not None:
+            kwargs["n_ctx"] = args.n_ctx
+        if args.max_tokens_auto:
+            kwargs["max_tokens"] = None
+        elif args.max_tokens is not None:
+            kwargs["max_tokens"] = args.max_tokens
+        if args.reasoning_budget is not None:
+            kwargs["reasoning_budget"] = args.reasoning_budget
+        if args.temperature is not None:
+            kwargs["temperature"] = args.temperature
+        if args.style is not None:
+            kwargs["response_style"] = args.style
+        updated, restarted = facade.update_runtime_settings(**kwargs)
+        print(formatters.format_runtime_settings(updated, out_format, restarted_llm=restarted))
+        return cli_config.DEFAULT_CLI_CONFIG.exit_ok
+    raise ValueError(f"Неизвестное действие settings: {args.settings_action}")
 
 
 def _make_common_parent() -> argparse.ArgumentParser:
@@ -423,6 +480,37 @@ def build_parser() -> argparse.ArgumentParser:
     ask_p.add_argument("--temperature", type=float, default=None)
     ask_p.add_argument("--max-tokens", type=int, default=None)
     ask_p.add_argument(
+        "--style",
+        choices=("coherent", "extractive", "strict"),
+        default=None,
+        help="Response synthesis style (coherent or extractive)",
+    )
+    ask_p.add_argument(
+        "--n-ctx",
+        type=int,
+        choices=core_config.ALLOWED_N_CTX,
+        default=None,
+        help="Override LLM context window size",
+    )
+    ask_p.add_argument(
+        "--reasoning-budget",
+        type=int,
+        default=None,
+        help="Override per-query reasoning token budget",
+    )
+    ask_p.add_argument(
+        "--react",
+        action="store_true",
+        help="Enable multi-hop ReAct retrieval loop",
+    )
+    ask_p.add_argument(
+        "--reasoning",
+        "--thinking",
+        dest="reasoning",
+        action="store_true",
+        help="Enable model reasoning/thinking budget",
+    )
+    ask_p.add_argument(
         "--fail-on-abstain",
         action="store_true",
         help="Return non-zero exit code when Abstention Gate rejects the query",
@@ -445,6 +533,32 @@ def build_parser() -> argparse.ArgumentParser:
     diag_trace.add_argument("--list", dest="list_recent", action="store_true")
     diag_trace.add_argument("--limit", type=int, default=20)
     diag_trace.set_defaults(handler=_handle_diagnose)
+
+    # settings
+    settings_p = subparsers.add_parser(
+        "settings",
+        parents=[common],
+        help="View or update persisted runtime generation settings",
+    )
+    settings_sub = settings_p.add_subparsers(dest="settings_action", required=True)
+    settings_show = settings_sub.add_parser("show", parents=[common], help="Show settings")
+    settings_show.set_defaults(handler=_handle_settings)
+    settings_set = settings_sub.add_parser("set", parents=[common], help="Update settings")
+    settings_set.add_argument("--n-ctx", type=int, choices=core_config.ALLOWED_N_CTX, default=None)
+    settings_set.add_argument("--max-tokens", type=int, default=None)
+    settings_set.add_argument(
+        "--max-tokens-auto",
+        action="store_true",
+        help="Reset max_tokens to Auto (AdaptiveContext)",
+    )
+    settings_set.add_argument("--reasoning-budget", type=int, default=None)
+    settings_set.add_argument("--temperature", type=float, default=None)
+    settings_set.add_argument(
+        "--style",
+        choices=("coherent", "extractive", "strict"),
+        default=None,
+    )
+    settings_set.set_defaults(handler=_handle_settings)
 
     return parser
 

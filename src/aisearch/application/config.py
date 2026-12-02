@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 from aisearch.adapters import config as adapters_config
 from aisearch.core import config as core_config
+from aisearch.domain import models
 
 
 @dataclass(frozen=True)
@@ -15,6 +16,8 @@ class LifecycleConfig:
     os_reserve_mb: int = core_config.DEFAULT_CORE_CONFIG.memory.os_reserve_mb
     available_headroom_mb: int = core_config.DEFAULT_CORE_CONFIG.memory.available_headroom_mb
     high_ram_threshold_mb: int = core_config.DEFAULT_CORE_CONFIG.memory.high_ram_threshold_mb
+    base_n_ctx: int = 4096
+    kv_cache_extra_mb_per_4k: int = 512
     ocr_worker_max_workers: int = 1
     ocr_page_timeout_s: float = 60.0
     ram_deficit_msg: str = (
@@ -71,6 +74,8 @@ class RagPipelineConfig:
     default_reasoning_budget: int = (
         adapters_config.DEFAULT_ADAPTERS_CONFIG.llama_server.default_reasoning_budget
     )
+    default_response_style: models.ResponseStyle = models.ResponseStyle.COHERENT
+    runtime_settings_key: str = "runtime_settings_v1"
     default_image_max_tokens: int = (
         adapters_config.DEFAULT_ADAPTERS_CONFIG.llama_server.default_image_max_tokens
     )

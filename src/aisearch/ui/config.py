@@ -48,6 +48,7 @@ class ServerConfig:
     crop_cache_control: str = "private, max-age=300"
     slow_request_warn_ms: float = 1000.0
     timing_skip_paths: tuple[str, ...] = ("/api/health",)
+    low_ram_warning_threshold_mb: int = 18432
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,18 @@ class UIMessagesConfig:
     )
     auth_error_detail: str = "Недействительный или отсутствующий токен сессии X-App-Token."
     folder_dialog_title: str = "Выберите папку с документами"
+    settings_saved: str = "Настройки сохранены."
+    settings_saved_restarted: str = (
+        "Настройки сохранены. LLM-сервер перезапущен с новым размером контекста."
+    )
+    settings_conflict_chat_active: str = (
+        "Нельзя изменить настройки во время активного ответа в чате. "
+        "Дождитесь завершения или остановите генерацию."
+    )
+    settings_ram_warning_16gb: str = (
+        "На системах с 16 ГБ ОЗУ контекст 6144–8192 токенов увеличивает расход памяти "
+        "под KV-кэш и может замедлить работу; смена n_ctx перезапускает llama-server."
+    )
 
 
 DEFAULT_WINDOW_CONFIG = DesktopWindowConfig()
